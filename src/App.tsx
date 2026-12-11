@@ -9,6 +9,54 @@ import {
 import { AnimatePresence, motion } from "framer-motion";
 // PeerJS assigns a random id when constructed with an empty string.
 import Peer, { type DataConnection } from "peerjs";
+import { Modal, ModalHeader } from "./components/Modal";
+import { TermsDialog } from "./components/TermsDialog";
+import {
+  OpenChatLobby,
+  OpenChatMembersDialog,
+  OpenChatRulesDialog,
+  OpenChatSettingsDialog,
+} from "./components/OpenChatDialogs";
+import { maskBannedWords, normalizeBannedWords } from "./lib/moderation";
+import {
+  OPEN_CHAT_MAX_ADMINS,
+  OPEN_CHAT_MAX_MEMBERS,
+  OPEN_CHAT_MAX_ROOMS_PER_USER,
+  adminCount,
+  anonymousLabel,
+  canAddMember,
+  canModerate,
+  canPromoteToAdmin,
+  isValidRoomCode,
+  normalizeRoomCode,
+  removeMember as removeRoomMember,
+  slowModeWaitMs,
+  type OpenChatRoom,
+} from "./lib/openchat";
+import {
+  appendOpenMessage,
+  emptyOpenChatState,
+  normalizeOpenChatState,
+  type OpenChatMessage,
+  type OpenChatState,
+} from "./lib/openchatState";
+import { mergeRemoteRoom, sanitizeRemoteRoom } from "./lib/openchatRemote";
+import {
+  rendezvousId,
+  roomToSyncPayload,
+  type OpenChatPacket,
+} from "./lib/openchatProtocol";
+import {
+  acceptTerms,
+  hasAcceptedCurrentTerms,
+  loadTerms,
+  removeTerms,
+  saveTerms,
+  TERMS_VERSION,
+  type TermsRecord,
+} from "./lib/terms";
+import { safeAvatarUrl, safeColor, safeId, safePeerId, safeString, safeTimestamp } from "./lib/sanitize";
+
 import {
   Activity,
   AlertTriangle,
@@ -22,6 +70,7 @@ import {
   ChevronDown,
   Clock,
   Copy,
+  Crown,
   Database,
   DoorOpen,
   Download,
@@ -42,6 +91,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  ScrollText,
   Search,
   Send,
   Settings,
@@ -143,6 +193,8 @@ type LocalData = {
   groupDeletions: Record<string, GroupDeletionJob[]>;
   outbox: OutboxItem[];
   tombstones: Tombstone[];
+  /** Open Chat rooms this device has joined, keyed by local account id. */
+  openChat?: Record<string, OpenChatState>;
 };
 
 type Drafts = Record<string, Record<string, string>>;
@@ -268,6 +320,7 @@ const emptyData = (): LocalData => ({
   groupDeletions: {},
   outbox: [],
   tombstones: [],
+  openChat: {},
 });
 
 function uid() {
@@ -319,23 +372,246 @@ function pruneEverything(draft: LocalData) {
   });
 }
 
+/** Coerces one stored/incoming profile. Returns null when unusable. */
+function normalizeProfile(input: unknown): Profile | null {
+  if (!input || typeof input !== "object") return null;
+  const record = input as Record<string, unknown>;
+  const id = safeId(record.id);
+  const peerId = safePeerId(record.peerId);
+  const nickname = safeString(record.nickname, 15);
+  if (!id || !peerId || !nickname) return null;
+  return {
+    id,
+    peerId,
+    nickname,
+    bio: safeString(record.bio, 200),
+    color: safeColor(record.color),
+    createdAt: safeTimestamp(record.createdAt),
+    avatarImage: safeAvatarUrl(record.avatarImage) ?? undefined,
+  };
+}
+
+function normalizeFriend(input: unknown): Friend | null {
+  const profile = normalizeProfile(input);
+  if (!profile) return null;
+  const record = input as Record<string, unknown>;
+  const relation = record.relation;
+  const safeRelation: Friend["relation"] =
+    relation === "blocked" || relation === "blockedByThem" ? relation : "active";
+  const request = record.deleteRequest;
+  let deleteRequest: Friend["deleteRequest"];
+  if (request && typeof request === "object") {
+    const item = request as Record<string, unknown>;
+    const requestId = safeId(item.id);
+    const direction = item.direction === "in" || item.direction === "out" ? item.direction : null;
+    if (requestId && direction) {
+      deleteRequest = {
+        id: requestId,
+        direction,
+        requestedAt: safeTimestamp(item.requestedAt),
+      };
+    }
+  }
+  return {
+    ...profile,
+    addedAt: safeTimestamp(record.addedAt),
+    relation: safeRelation,
+    deleteRequest,
+  };
+}
+
+function normalizeMessageRecord(input: unknown, chatId: string): ChatMessage | null {
+  if (!input || typeof input !== "object") return null;
+  const record = input as Record<string, unknown>;
+  const id = safeId(record.id);
+  const senderId = safeId(record.senderId);
+  if (!id || !senderId) return null;
+  const kind = record.kind;
+  const safeKind: MessageKind =
+    kind === "sticker" || kind === "deletion-log" ? kind : "text";
+  const pending = Array.isArray(record.pendingFor)
+    ? record.pendingFor.filter((item): item is string => typeof item === "string").slice(0, 500)
+    : undefined;
+  return {
+    id,
+    chatId: safeString(record.chatId, 80) || chatId,
+    senderId,
+    senderName: safeString(record.senderName, 40),
+    text: safeString(record.text, 2000),
+    kind: safeKind,
+    sentAt: safeTimestamp(record.sentAt),
+    status: record.status === "queued" ? "queued" : "sent",
+    pendingFor: pending,
+  };
+}
+
+function normalizeGroup(input: unknown): Group | null {
+  if (!input || typeof input !== "object") return null;
+  const record = input as Record<string, unknown>;
+  const id = safeId(record.id);
+  const creatorId = safeId(record.creatorId);
+  if (!id || !creatorId) return null;
+  const members = Array.isArray(record.members)
+    ? record.members
+        .map((member) => normalizeProfile(member))
+        .filter((member): member is Profile => !!member)
+        .slice(0, 500)
+    : [];
+  return {
+    id,
+    name: safeString(record.name, 80) || "Group",
+    creatorId,
+    members,
+    createdAt: safeTimestamp(record.createdAt),
+  };
+}
+
+function normalizeGroupDeletion(input: unknown): GroupDeletionJob | null {
+  if (!input || typeof input !== "object") return null;
+  const record = input as Record<string, unknown>;
+  const id = safeId(record.id);
+  const groupId = safeId(record.groupId);
+  const senderId = safeId(record.senderId);
+  if (!id || !groupId || !senderId) return null;
+  const entries = Array.isArray(record.entries)
+    ? record.entries
+        .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object")
+        .map((entry) => ({ id: safeId(entry.id), sentAt: safeTimestamp(entry.sentAt) }))
+        .filter((entry) => !!entry.id)
+    : [];
+  const pendingFor = Array.isArray(record.pendingFor)
+    ? record.pendingFor.filter((item): item is string => typeof item === "string")
+    : [];
+  return {
+    id,
+    groupId,
+    senderId,
+    senderName: safeString(record.senderName, 40),
+    entries,
+    pendingFor,
+    createdAt: safeTimestamp(record.createdAt),
+  };
+}
+
+/**
+ * Coerces any stored or imported blob into a valid LocalData.
+ *
+ * Every field is validated: this function is the only barrier between
+ * attacker-controlled JSON (an imported backup, a received transfer) and the
+ * React render tree, so it must never pass a value through untouched.
+ */
 function normalizeData(input: unknown): LocalData {
   const parsed = input as Partial<LocalData> | null;
   if (!parsed || !Array.isArray(parsed.accounts)) return emptyData();
+
+  const accounts = parsed.accounts
+    .map((account) => normalizeProfile(account))
+    .filter((account): account is Profile => !!account)
+    .slice(0, 5);
   const next: LocalData = {
     ...emptyData(),
-    ...parsed,
     version: 1,
-    accounts: parsed.accounts,
-    friends: parsed.friends ?? {},
-    messages: parsed.messages ?? {},
-    groups: parsed.groups ?? {},
-    receipts: parsed.receipts ?? {},
-    presence: parsed.presence ?? {},
-    groupDeletions: parsed.groupDeletions ?? {},
-    outbox: (parsed.outbox ?? []).slice(-OUTBOX_LIMIT),
-    tombstones: parsed.tombstones ?? [],
+    accounts,
+    friends: {},
+    messages: {},
+    groups: {},
+    receipts: {},
+    presence: {},
+    groupDeletions: {},
+    outbox: [],
+    tombstones: [],
+    openChat: {},
   };
+
+  const recordOf = (value: unknown): Record<string, unknown> =>
+    value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+
+  Object.entries(recordOf(parsed.friends)).forEach(([ownerId, list]) => {
+    if (!safeId(ownerId) || !Array.isArray(list)) return;
+    next.friends[ownerId] = list
+      .map((friend) => normalizeFriend(friend))
+      .filter((friend): friend is Friend => !!friend);
+  });
+
+  Object.entries(recordOf(parsed.messages)).forEach(([ownerId, threads]) => {
+    if (!safeId(ownerId)) return;
+    const out: Record<string, ChatMessage[]> = {};
+    Object.entries(recordOf(threads)).forEach(([chatId, list]) => {
+      if (!safeId(chatId) || !Array.isArray(list)) return;
+      out[chatId] = list
+        .map((message) => normalizeMessageRecord(message, chatId))
+        .filter((message): message is ChatMessage => !!message);
+    });
+    next.messages[ownerId] = out;
+  });
+
+  Object.entries(recordOf(parsed.groups)).forEach(([ownerId, list]) => {
+    if (!safeId(ownerId) || !Array.isArray(list)) return;
+    next.groups[ownerId] = list
+      .map((group) => normalizeGroup(group))
+      .filter((group): group is Group => !!group);
+  });
+
+  Object.entries(recordOf(parsed.receipts)).forEach(([ownerId, entries]) => {
+    if (!safeId(ownerId)) return;
+    const out: Record<string, number> = {};
+    Object.entries(recordOf(entries)).forEach(([friendId, at]) => {
+      if (safeId(friendId)) out[friendId] = safeTimestamp(at);
+    });
+    next.receipts[ownerId] = out;
+  });
+
+  Object.entries(recordOf(parsed.presence)).forEach(([ownerId, entries]) => {
+    if (!safeId(ownerId)) return;
+    const out: Record<string, number> = {};
+    Object.entries(recordOf(entries)).forEach(([friendId, at]) => {
+      if (safeId(friendId)) out[friendId] = safeTimestamp(at);
+    });
+    next.presence[ownerId] = out;
+  });
+
+  Object.entries(recordOf(parsed.groupDeletions)).forEach(([ownerId, list]) => {
+    if (!safeId(ownerId) || !Array.isArray(list)) return;
+    next.groupDeletions[ownerId] = list
+      .map((job) => normalizeGroupDeletion(job))
+      .filter((job): job is GroupDeletionJob => !!job);
+  });
+
+  if (Array.isArray(parsed.outbox)) {
+    next.outbox = parsed.outbox
+      .filter((item): item is OutboxItem => !!item && typeof item === "object")
+      .map((item) => ({
+        id: safeId((item as OutboxItem).id),
+        ownerId: safeId((item as OutboxItem).ownerId),
+        toId: safeId((item as OutboxItem).toId),
+        toPeerId: safePeerId((item as OutboxItem).toPeerId),
+        action: (item as OutboxItem).action,
+        payload: (item as OutboxItem).payload,
+      }))
+      .filter((item) => item.id && item.ownerId && item.toId && item.toPeerId)
+      .slice(-OUTBOX_LIMIT);
+  }
+
+  if (Array.isArray(parsed.tombstones)) {
+    next.tombstones = parsed.tombstones
+      .filter((item): item is Tombstone => !!item && typeof item === "object")
+      .map((item) => ({
+        accountId: safeId(item.accountId),
+        peerId: safePeerId(item.peerId),
+        targets: Array.isArray(item.targets)
+          ? item.targets
+              .map((target) => ({ id: safeId(target?.id), peerId: safePeerId(target?.peerId) }))
+              .filter((target) => !!target.id && !!target.peerId)
+          : [],
+      }))
+      .filter((item) => item.accountId && item.peerId && item.targets.length > 0);
+  }
+
+  Object.entries(recordOf(parsed.openChat)).forEach(([ownerId, state]) => {
+    if (!safeId(ownerId)) return;
+    next.openChat![ownerId] = normalizeOpenChatState(state);
+  });
+
   pruneEverything(next);
   return next;
 }
@@ -618,61 +894,8 @@ function BrandMark({ compact = false }: { compact?: boolean }) {
   );
 }
 
-function Modal({
-  children,
-  onClose,
-  className = "",
-  labelledBy,
-}: {
-  children: React.ReactNode;
-  onClose: () => void;
-  className?: string;
-  labelledBy?: string;
-}) {
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
-  return (
-    <motion.div
-      className="modal-backdrop"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
-    >
-      <motion.div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={labelledBy}
-        className={`modal-panel ${className}`}
-        initial={{ opacity: 0, y: 18, scale: 0.98 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 12, scale: 0.98 }}
-        transition={{ type: "spring", stiffness: 360, damping: 30 }}
-      >
-        {children}
-      </motion.div>
-    </motion.div>
-  );
-}
-
-function ModalHeader({ title, subtitle, onClose }: { title: string; subtitle?: string; onClose: () => void }) {
-  return (
-    <div className="modal-header">
-      <div>
-        <h2 id="modal-title">{title}</h2>
-        {subtitle && <p>{subtitle}</p>}
-      </div>
-      <button className="icon-button" onClick={onClose} aria-label="Close"><X size={19} /></button>
-    </div>
-  );
-}
-
+// Modal / ModalHeader live in their own module so new dialogs can share the
+// focus trap and unique title ids. Re-exported here for existing call sites.
 function ProfileFields({
   nickname,
   bio,
@@ -724,20 +947,38 @@ function ProfileFields({
 
 /* ------------------------------- onboarding ------------------------------- */
 
-function Onboarding({ onCreate, theme, onTheme, onTransfer }: { onCreate: (profile: Profile) => void; theme: Theme; onTheme: (theme: Theme) => void; onTransfer: () => void }) {
+function Onboarding({
+  onCreate,
+  theme,
+  onTheme,
+  onTransfer,
+  termsAccepted,
+  onAcceptTerms,
+}: {
+  onCreate: (profile: Profile) => void;
+  theme: Theme;
+  onTheme: (theme: Theme) => void;
+  onTransfer: () => void;
+  termsAccepted: boolean;
+  onAcceptTerms: () => void;
+}) {
   const [step, setStep] = useState<"landing" | "profile" | "safety">("landing");
   const [nickname, setNickname] = useState("");
   const [bio, setBio] = useState("");
   const [age, setAge] = useState(false);
   const [risk, setRisk] = useState(false);
   const [availability, setAvailability] = useState(false);
+  const [termsChecked, setTermsChecked] = useState(false);
+  const [showTerms, setShowTerms] = useState(false);
 
   const profileValid = NAME_RE.test(nickname) && bio.length <= 100;
+  void termsAccepted;
   const restart = () => {
     setStep("landing");
     setAge(false);
     setRisk(false);
     setAvailability(false);
+    setTermsChecked(false);
   };
 
   return (
@@ -799,6 +1040,9 @@ function Onboarding({ onCreate, theme, onTheme, onTransfer }: { onCreate: (profi
             <button className="text-button back-button" onClick={() => setStep("profile")}><ArrowLeft size={16} /> Back</button>
             <div className="step-indicator"><span className="active" /> <span className="active" /></div>
             <p className="overline warning"><Shield size={14} /> Before you enter</p>
+            <button className="text-button terms-link" onClick={() => setShowTerms(true)}>
+              <ScrollText size={14} /> Read the full Terms of Service
+            </button>
             <h1>Private means unmonitored.</h1>
             <p className="setup-support">Chasy P is a direct communication tool. Please read and accept every point to continue.</p>
             <div className="consent-list">
@@ -818,12 +1062,40 @@ function Onboarding({ onCreate, theme, onTheme, onTransfer }: { onCreate: (profi
                 <span><strong>The service may be suspended without prior notice.</strong><small>Chasy P is provided as-is, with no guarantee of availability, and may be changed, interrupted, or discontinued at any time without prior notice.</small></span>
               </label>
             </div>
+            <label className={termsChecked ? "consent-row checked" : "consent-row"}>
+              <input
+                type="checkbox"
+                checked={termsChecked}
+                onChange={(event) => {
+                  setTermsChecked(event.target.checked);
+                  if (event.target.checked) onAcceptTerms();
+                }}
+              />
+              <span className="custom-check">{termsChecked && <Check size={15} />}</span>
+              <span>
+                <strong>I accept the Terms of Service.</strong>
+                <small>
+                  Includes the Open Chat rules: rooms are public to anyone with the code, you appear
+                  only as “User: N”, and room Owners and their administrators can set rules, filter
+                  banned words, and remove participants.
+                </small>
+              </span>
+            </label>
             <div className="setup-actions two-up consent-actions">
               <button className="secondary-button" onClick={restart}>Disagree</button>
-              <button className="primary-button" disabled={!age || !risk || !availability} onClick={() => onCreate(makeProfile(nickname, bio))}>Agree and enter</button>
+              <button
+                className="primary-button"
+                disabled={!age || !risk || !availability || !termsChecked}
+                onClick={() => onCreate(makeProfile(nickname, bio))}
+              >
+                Agree and enter
+              </button>
             </div>
           </motion.section>
         )}
+      </AnimatePresence>
+      <AnimatePresence>
+        {showTerms && <TermsDialog mode="review" onAccept={onAcceptTerms} onClose={() => setShowTerms(false)} />}
       </AnimatePresence>
       <footer className="onboarding-footer">Local-first · WebRTC · No application database · Inside iframe</footer>
     </main>
@@ -1440,6 +1712,8 @@ function SettingsDialog({
   onImport,
   onTransfer,
   onEraseDevice,
+  onShowTerms,
+  termsAccepted,
 }: {
   theme: Theme;
   onTheme: (theme: Theme) => void;
@@ -1464,6 +1738,8 @@ function SettingsDialog({
   onImport: () => void;
   onTransfer: () => void;
   onEraseDevice: () => void;
+  onShowTerms: () => void;
+  termsAccepted: boolean;
 }) {
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="modal-title">
@@ -1536,6 +1812,19 @@ function SettingsDialog({
         <button onClick={onExport}><Download size={18} /><span><strong>Export backup</strong><small>Download everything as a JSON file.</small></span></button>
         <button onClick={onImport}><FileUp size={18} /><span><strong>Import backup</strong><small>Replace local data with a saved file.</small></span></button>
         <button className="danger-text" onClick={onEraseDevice}><Eraser size={18} /><span><strong>Erase this device</strong><small>Removes every identity, friend, and message stored here.</small></span></button>
+      </div>
+
+      <p className="small-label section-gap">Legal</p>
+      <div className="action-list compact-actions">
+        <button onClick={onShowTerms}>
+          <ScrollText size={18} />
+          <span>
+            <strong>Terms of Service</strong>
+            <small>
+              Version {TERMS_VERSION} · {termsAccepted ? "accepted on this identity" : "not accepted yet"}
+            </small>
+          </span>
+        </button>
       </div>
 
       <div className="technical-note"><Info size={16} /><p>Retention: direct chats keep {DIRECT_LIMIT} entries, groups keep members × {GROUP_PER_MEMBER}. Anything older than 30 days is removed automatically. Deletion logs count toward these limits. A friend is only removed unilaterally if a deletion request was submitted and they remained offline for 1 month without connecting.</p></div>
@@ -1685,7 +1974,7 @@ function App() {
   const [activeId, setActiveId] = useState(() => safeSessionGet(SESSION_KEY) || firstAccountId);
   const [selected, setSelected] = useState<string>("");
   const [mobileChat, setMobileChat] = useState(false);
-  const [section, setSection] = useState<"friends" | "groups">("friends");
+  const [section, setSection] = useState<"friends" | "groups" | "open">("friends");
   const [search, setSearch] = useState("");
   const [modal, setModal] = useState<
     | "add" | "account" | "edit-profile" | "delete-account" | "group" | "group-info"
@@ -1714,6 +2003,22 @@ function App() {
   const [notifyTick, setNotifyTick] = useState(0);
   const [noticeState, setNoticeState] = useState<"idle" | "online" | "retrying">("idle");
   const [deliveredNotices, setDeliveredNotices] = useState(0);
+
+  /* --------------------------- terms and open chat ------------------------ */
+  const [terms, setTerms] = useState<TermsRecord>(loadTerms);
+  const [termsReview, setTermsReview] = useState(false);
+  // First-run acceptance is gated before an identity (and therefore a record) exists.
+  const [onboardingTermsAccepted, setOnboardingTermsAccepted] = useState(false);
+  const [ocLobbyOpen, setOcLobbyOpen] = useState(false);
+  const [ocActiveRoomId, setOcActiveRoomId] = useState("");
+  const [ocSettingsOpen, setOcSettingsOpen] = useState(false);
+  const [ocMembersOpen, setOcMembersOpen] = useState(false);
+  const [ocRulesOpen, setOcRulesOpen] = useState(false);
+  const [ocComposerText, setOcComposerText] = useState("");
+  const [ocHint, setOcHint] = useState("");
+  const [ocBusy, setOcBusy] = useState("");
+  const ocPeersRef = useRef<Map<string, Peer>>(new Map());
+  const ocFeedRef = useRef<HTMLDivElement | null>(null);
 
   const dataRef = useRef(data);
   const draftsRef = useRef(drafts);
@@ -2124,6 +2429,799 @@ function App() {
     });
     return true;
   }, [mutate]);
+
+  /* --------------------------------- terms -------------------------------- */
+
+  const termsSatisfied = hasAcceptedCurrentTerms(terms.records, activeId);
+  const termsNeedsUpdate = !termsSatisfied && terms.records.some((record) => record.accountId === activeId);
+
+  const handleAcceptTerms = () => {
+    if (!activeId) return;
+    const next = acceptTerms(terms.records, activeId);
+    setTerms(next);
+    saveTerms(next);
+    setTermsReview(false);
+    setToast("Terms of Service accepted.");
+  };
+
+  /* ------------------------------- open chat ------------------------------ */
+
+  const activeOpenChat = useMemo<OpenChatState>(
+    () => (active ? data.openChat?.[active.id] ?? emptyOpenChatState() : emptyOpenChatState()),
+    [active, data.openChat]
+  );
+  const ocRoom = ocActiveRoomId ? activeOpenChat.rooms[ocActiveRoomId] : undefined;
+  const ocMembership = ocActiveRoomId ? activeOpenChat.membership[ocActiveRoomId] : undefined;
+  const ocMyMember = ocRoom && ocMembership
+    ? ocRoom.members.find((member) => member.id === ocMembership.memberId)
+    : undefined;
+  const ocMessages = ocActiveRoomId ? activeOpenChat.messages[ocActiveRoomId] ?? [] : [];
+  const ocMySeatId = ocMembership?.memberId ?? "";
+  const ocIsOwner = ocMyMember?.role === "owner";
+  const ocJoinedRooms = useMemo(() => Object.values(activeOpenChat.rooms), [activeOpenChat.rooms]);
+  const ocCanModerate = !!ocRoom && !!ocMySeatId && canModerate(ocRoom, ocMySeatId);
+
+  /** Writes only this account's Open Chat slice, leaving other identities alone. */
+  const ocMutate = useCallback(
+    (recipe: (state: OpenChatState) => void) => {
+      const ownerId = activeIdRef.current;
+      if (!ownerId) return;
+      mutate((draft) => {
+        if (!draft.openChat) draft.openChat = {};
+        if (!draft.openChat[ownerId]) draft.openChat[ownerId] = emptyOpenChatState();
+        recipe(draft.openChat[ownerId]);
+      });
+    },
+    [mutate]
+  );
+
+  const ocAppendMessage = useCallback(
+    (roomId: string, message: OpenChatMessage) => {
+      ocMutate((state) => {
+        state.messages[roomId] = appendOpenMessage(state.messages[roomId], message);
+      });
+    },
+    [ocMutate]
+  );
+
+  /**
+   * Looks up an open connection to a peer.
+   *
+   * PeerJS 1.5 stores connections in a private Map (`peer._connections`), while
+   * older releases exposed a plain `connections` object, and the public typings
+   * only declare the getter-less form. Support both layouts and never throw.
+   */
+  const ocConnectionTo = useCallback((targetPeerId: string): DataConnection | undefined => {
+    const peer = ocPeersRef.current.get(targetPeerId);
+    if (!peer) return undefined;
+    const loose = peer as unknown as {
+      _connections?: unknown;
+      connections?: unknown;
+    };
+    const store = loose._connections ?? loose.connections;
+    let list: DataConnection[] | undefined;
+    if (store instanceof Map) {
+      list = (store as Map<string, DataConnection[]>).get(targetPeerId);
+    } else if (store && typeof store === "object") {
+      list = (store as Record<string, DataConnection[] | undefined>)[targetPeerId];
+    }
+    return list?.find((conn) => conn.open);
+  }, []);
+
+  const ocRoomSnapshot = useCallback((roomId: string) => {
+    const ownerId = activeIdRef.current;
+    return ownerId ? dataRef.current.openChat?.[ownerId]?.rooms[roomId] : undefined;
+  }, []);
+
+  /**
+   * Owner/first-hop delivery: reaches every member directly, because each
+   * member holds a connection to the room host.
+   */
+  const ocBroadcast = useCallback(
+    (roomId: string, packet: OpenChatPacket, exceptPeerId?: string) => {
+      const room = ocRoomSnapshot(roomId);
+      if (!room) return;
+      room.members.forEach((member) => {
+        if (member.peerId === exceptPeerId) return;
+        const conn = ocConnectionTo(member.peerId);
+        if (conn) conn.send({ packet, from: activeIdRef.current });
+      });
+    },
+    [ocRoomSnapshot]
+  );
+
+  /**
+   * Star topology: members are only connected to the host, so anything a member
+   * sends is addressed to a peer id and the host forwards it here.
+   */
+  const ocRoute = useCallback((_roomId: string, targetPeerId: string, packet: OpenChatPacket) => {
+    const ownerId = activeIdRef.current;
+    const conn = ocConnectionTo(targetPeerId);
+    if (conn) {
+      conn.send({ packet, from: ownerId });
+      return true;
+    }
+    return false;
+  }, [ocConnectionTo]);
+
+  /**
+   * Sends a packet by seat: direct when we are the host, otherwise relayed to
+   * the host once with a target so the host can forward it.
+   */
+  const ocSendToSeat = useCallback(
+    (roomId: string, targetPeerId: string, packet: OpenChatPacket) => {
+      const ownerId = activeIdRef.current;
+      const room = ocRoomSnapshot(roomId);
+      if (!room) return;
+      const mine = ownerId ? dataRef.current.openChat?.[ownerId]?.membership[roomId] : undefined;
+      const mySeat = mine ? room.members.find((member) => member.id === mine.memberId) : undefined;
+      if (mySeat?.role === "owner") {
+        ocRoute(roomId, targetPeerId, packet);
+        return;
+      }
+      const hostSeat = room.members.find((member) => member.role === "owner");
+      if (!hostSeat || hostSeat.peerId === targetPeerId) return;
+      const hostConn = ocConnectionTo(hostSeat.peerId);
+      if (hostConn?.open) hostConn.send({ packet: { ...packet, relayTo: targetPeerId }, from: ownerId });
+    },
+    [ocConnectionTo, ocRoomSnapshot, ocRoute]
+  );
+
+  const ocSystemNotice = useCallback(
+    (roomId: string, text: string) => {
+      ocAppendMessage(roomId, {
+        id: uid(),
+        roomId,
+        seatId: "",
+        userNumber: 0,
+        text,
+        kind: "system",
+        sentAt: Date.now(),
+      });
+    },
+    [ocAppendMessage]
+  );
+
+  const ocSyncRoom = useCallback(
+    (roomId: string) => {
+      const room = ocRoomSnapshot(roomId);
+      if (!room) return;
+      ocBroadcast(roomId, roomToSyncPayload(room));
+    },
+    [ocBroadcast, ocRoomSnapshot]
+  );
+
+  /** Builds a welcome packet for a seat that already exists in the room. */
+  const ocWelcomeFor = (
+    room: OpenChatRoom,
+    seat: { id: string; userNumber: number },
+    requestId: string
+  ): OpenChatPacket => ({
+    type: "oc-welcome",
+    roomCode: room.id,
+    requestId,
+    roomName: room.name,
+    topic: room.topic,
+    rules: room.rules,
+    bannedWords: room.bannedWords,
+    members: room.members,
+    seatId: seat.id,
+    userNumber: seat.userNumber,
+  });
+
+  /**
+   * Handles a join request. Only the room's host acts on it; the packet is
+   * ignored by everybody else, so a member cannot seat anyone.
+   */
+  const ocHandleIntro = useCallback(
+    (packet: Extract<OpenChatPacket, { type: "oc-intro" }>) => {
+      const ownerId = activeIdRef.current;
+      const state = ownerId ? dataRef.current.openChat?.[ownerId] : undefined;
+      const room = state?.rooms[packet.roomCode];
+      if (!room || !ownerId) return;
+      const mySeat = state?.membership[packet.roomCode];
+      const me = room.members.find((member) => member.id === mySeat?.memberId);
+      if (!me || me.role !== "owner") return;
+
+      if ((state?.bans[packet.roomCode] ?? []).includes(packet.peerId)) {
+        ocRoute(room.id, packet.peerId, { type: "oc-remove", roomCode: room.id, seatId: "" });
+        return;
+      }
+
+      const existing = room.members.find((member) => member.peerId === packet.peerId);
+      if (existing) {
+        ocRoute(room.id, packet.peerId, ocWelcomeFor(room, existing, packet.requestId));
+        return;
+      }
+
+      if (!canAddMember(room)) {
+        ocRoute(room.id, packet.peerId, { type: "oc-remove", roomCode: room.id, seatId: "" });
+        setOcHint(`That room is full (${OPEN_CHAT_MAX_MEMBERS} members).`);
+        return;
+      }
+
+      const usedNumbers = new Set(room.members.map((member) => member.userNumber));
+      let userNumber = 1;
+      while (usedNumbers.has(userNumber)) userNumber += 1;
+      const member = {
+        id: uid(),
+        peerId: packet.peerId,
+        role: "member" as const,
+        userNumber,
+        joinedAt: Date.now(),
+      };
+      const nextRoom: OpenChatRoom = { ...room, members: [...room.members, member] };
+
+      ocMutate((current) => {
+        current.rooms[room.id] = nextRoom;
+        current.messages[room.id] = appendOpenMessage(current.messages[room.id], {
+          id: uid(),
+          roomId: room.id,
+          seatId: "",
+          userNumber: 0,
+          text: `${anonymousLabel(userNumber)} joined.`,
+          kind: "system",
+          sentAt: Date.now(),
+        });
+      });
+
+      ocRoute(room.id, packet.peerId, ocWelcomeFor(nextRoom, member, packet.requestId));
+      ocBroadcast(room.id, roomToSyncPayload(nextRoom), packet.peerId);
+    },
+    [ocBroadcast, ocMutate, ocRoute]
+  );
+
+  /** Accepts a room message, masking banned words with the room's own list. */
+  const ocHandleMessage = useCallback(
+    (roomId: string, message: OpenChatMessage) => {
+      const ownerId = activeIdRef.current;
+      const state = ownerId ? dataRef.current.openChat?.[ownerId] : undefined;
+      const room = state?.rooms[roomId];
+      if (!room) return;
+      const seatedAuthor = room.members.some((member) => member.id === message.seatId);
+      const isMine = state?.membership[roomId]?.memberId === message.seatId;
+      if (!seatedAuthor && !isMine) return;
+      const authorPeerId = room.members.find((member) => member.id === message.seatId)?.peerId ?? "";
+      if (authorPeerId && (state?.bans[roomId] ?? []).includes(authorPeerId)) return;
+      const text = message.kind === "system" ? message.text : maskBannedWords(message.text, room.bannedWords);
+      ocAppendMessage(roomId, { ...message, text, roomId });
+    },
+    [ocAppendMessage]
+  );
+
+  /** Applies an owner-issued room snapshot (membership, roles, rules, words). */
+  const ocApplySync = useCallback(
+    (payload: Extract<OpenChatPacket, { type: "oc-sync" }>, roomId: string) => {
+      const ownerId = activeIdRef.current;
+      const state = ownerId ? dataRef.current.openChat?.[ownerId] : undefined;
+      if (!state) return;
+      const local = state.rooms[roomId];
+      const seatId = state.membership[roomId]?.memberId ?? null;
+      const remote = sanitizeRemoteRoom(
+        {
+          id: roomId,
+          name: payload.roomName,
+          topic: payload.topic,
+          rules: payload.rules,
+          bannedWords: payload.bannedWords,
+          code: local?.code ?? roomId,
+          createdAt: local?.createdAt ?? Date.now(),
+          ownerId: "",
+          members: payload.members,
+        },
+        roomId
+      );
+      if (!remote) return;
+
+      const merged = mergeRemoteRoom(local, remote, seatId);
+      if (seatId && !merged.members.some((member) => member.id === seatId)) {
+        ocMutate((current) => {
+          delete current.rooms[roomId];
+          delete current.membership[roomId];
+          delete current.messages[roomId];
+          delete current.lastSentAt[roomId];
+        });
+        setOcActiveRoomId("");
+        setOcHint("You were removed from that room.");
+        return;
+      }
+      ocMutate((current) => {
+        current.rooms[roomId] = merged;
+        const membership = current.membership[roomId];
+        const seat = membership ? merged.members.find((member) => member.id === membership.memberId) : undefined;
+        if (membership && seat) current.membership[roomId] = { ...membership, userNumber: seat.userNumber };
+      });
+    },
+    [ocMutate]
+  );
+
+  /**
+   * Forgets a room locally.
+   *
+   * `dropPlaceholder` is used when leaving a join attempt that never got a seat:
+   * a seated room is kept so it can be reopened from the lobby.
+   */
+  const ocLeaveRoomLocally = useCallback(
+    (roomId: string, notice: string, dropPlaceholder = true) => {
+      ocMutate((current) => {
+        if (dropPlaceholder) {
+          delete current.rooms[roomId];
+          delete current.membership[roomId];
+          delete current.messages[roomId];
+          delete current.lastSentAt[roomId];
+        }
+      });
+      setOcActiveRoomId("");
+      setOcSettingsOpen(false);
+      setOcMembersOpen(false);
+      setOcHint(notice);
+    },
+    [ocMutate]
+  );
+
+  /** Back to the room list without leaving; removes a seatless placeholder. */
+  const ocBackToRooms = () => {
+    setMobileChat(false);
+    setSection("open");
+    if (ocRoom && !ocMembership) ocLeaveRoomLocally(ocRoom.id, "", true);
+  };
+
+  /** Removes a seat, reassigning ownership if the Owner left. */
+  const ocRemoveSeat = useCallback(
+    (roomId: string, seatId: string, reason: string) => {
+      const room = ocRoomSnapshot(roomId);
+      const seat = room?.members.find((member) => member.id === seatId);
+      if (!room || !seat) return;
+      const { room: nextRoom } = removeRoomMember(room, seatId);
+      ocMutate((current) => {
+        current.rooms[roomId] = nextRoom;
+        current.messages[roomId] = appendOpenMessage(current.messages[roomId], {
+          id: uid(),
+          roomId,
+          seatId: "",
+          userNumber: 0,
+          text: `${anonymousLabel(seat.userNumber)} ${reason}.`,
+          kind: "system",
+          sentAt: Date.now(),
+        });
+      });
+      ocRoute(roomId, seat.peerId, { type: "oc-remove", roomCode: roomId, seatId });
+      ocBroadcast(roomId, roomToSyncPayload(nextRoom), seat.peerId);
+    },
+    [ocBroadcast, ocMutate, ocRoomSnapshot, ocRoute]
+  );
+
+  /** Single entry point for every inbound Open Chat packet. */
+  const ocHandlePacket = useCallback(
+    (raw: unknown, roomId: string) => {
+      if (!raw || typeof raw !== "object") return;
+      const envelope = raw as { packet?: unknown; target?: unknown };
+      const packet = (envelope.packet ?? raw) as OpenChatPacket;
+      if (!packet || typeof packet !== "object" || typeof packet.type !== "string") return;
+      if (!packet.type.startsWith("oc-")) return;
+
+      const ownerId = activeIdRef.current;
+      const state = ownerId ? dataRef.current.openChat?.[ownerId] : undefined;
+      const room = state?.rooms[roomId];
+      if (!room) return;
+
+      // Host relay: forward a member's packet to its addressed recipient.
+      const relayTarget = typeof envelope.target === "string" ? envelope.target : "";
+      if (relayTarget) {
+        const mine = state?.membership[roomId]?.memberId;
+        const mySeat = room.members.find((member) => member.id === mine);
+        if (mySeat?.role === "owner" && room.members.some((member) => member.peerId === relayTarget)) {
+          ocRoute(roomId, relayTarget, packet);
+        }
+        return;
+      }
+
+      if ("roomCode" in packet && packet.roomCode !== roomId) return;
+
+      const mySeatForControl = room.members.find(
+        (member) => member.id === state?.membership[roomId]?.memberId
+      );
+      const iAmHost = mySeatForControl?.role === "owner";
+
+      switch (packet.type) {
+        case "oc-intro":
+          ocHandleIntro(packet);
+          // Seating changes the roster for everyone; the host publishes it.
+          if (iAmHost) ocSyncRoom(roomId);
+          return;
+        case "oc-welcome": {
+          const snapshot = sanitizeRemoteRoom(
+            {
+              id: roomId,
+              name: packet.roomName,
+              topic: packet.topic,
+              rules: packet.rules,
+              bannedWords: packet.bannedWords,
+              code: room.code,
+              createdAt: room.createdAt,
+              members: packet.members,
+              ownerId: "",
+            },
+            roomId
+          );
+          const mySeat = snapshot?.members.find((member) => member.id === packet.seatId);
+          if (!snapshot || !mySeat) return;
+          ocMutate((current) => {
+            current.rooms[roomId] = { ...snapshot, code: room.code };
+            current.membership[roomId] = {
+              memberId: packet.seatId,
+              userNumber: mySeat.userNumber,
+              peerId: mySeat.peerId,
+            };
+          });
+          setOcBusy("");
+          return;
+        }
+        case "oc-sync":
+          ocApplySync(packet, roomId);
+          return;
+        case "oc-msg": {
+          ocHandleMessage(roomId, packet.message);
+          // Star topology: the host is the only node every member is connected
+          // to, so it re-broadcasts a member's message to the other members.
+          if (iAmHost) {
+            const authorPeerId =
+              room.members.find((member) => member.id === packet.message.seatId)?.peerId ?? "";
+            if (authorPeerId && authorPeerId !== mySeatForControl?.peerId) {
+              ocBroadcast(roomId, packet, authorPeerId);
+            }
+          }
+          return;
+        }
+        case "oc-remove": {
+          const mine = state?.membership[roomId]?.memberId;
+          if (packet.seatId && packet.seatId !== mine) return;
+          ocLeaveRoomLocally(roomId, "You were removed from that room.");
+          return;
+        }
+        case "oc-leave":
+        case "oc-kick":
+          // Only the host maintains the roster; members learn it from oc-sync.
+          if (!iAmHost) return;
+          ocRemoveSeat(roomId, packet.seatId, packet.type === "oc-kick" ? "was removed by a moderator" : "left");
+          return;
+        default:
+          return;
+      }
+    },
+    [ocApplySync, ocHandleIntro, ocHandleMessage, ocLeaveRoomLocally, ocMutate, ocRemoveSeat, ocRoute]
+  );
+
+  const ocHandlePacketRef = useRef(ocHandlePacket);
+  ocHandlePacketRef.current = ocHandlePacket;
+
+  /**
+   * Per-room transport.
+   *
+   * Host: claims a peer id derived from the room code and relays all traffic,
+   * so a 500-member room never needs a full mesh.
+   * Member: dials the host and re-announces itself periodically.
+   */
+  useEffect(() => {
+    if (!active || !ocRoom) return;
+    const roomId = ocRoom.id;
+    const roomCode = ocRoom.code;
+    const isRoomOwner = ocMyMember?.role === "owner";
+    // A pending join has no seat yet; the host assigns one in the welcome.
+    const mySeat = { memberId: ocMembership?.memberId ?? "", userNumber: ocMembership?.userNumber ?? 0 };
+    let disposed = false;
+    const peer = new Peer(isRoomOwner ? rendezvousId(roomCode) : "", { debug: 0 });
+    const hostPeerId = rendezvousId(roomCode);
+
+    const attach = (conn: DataConnection) => {
+      conn.on("data", (payload) => {
+        if (disposed) return;
+        ocHandlePacketRef.current?.(payload, roomId);
+      });
+      conn.on("error", () => undefined);
+      return conn;
+    };
+
+    const introduce = (conn: DataConnection) => {
+      if (!conn.open) return;
+      conn.send({
+        packet: {
+          type: "oc-intro",
+          roomCode,
+          requestId: uid(),
+          memberId: mySeat.memberId,
+          peerId: peer.id,
+          userNumber: mySeat.userNumber,
+        } satisfies OpenChatPacket,
+        from: activeIdRef.current,
+      });
+    };
+
+    const dialHost = () => {
+      if (disposed || isRoomOwner || !peer.open) return;
+      const existing = ocConnectionTo(hostPeerId);
+      if (existing?.open) {
+        introduce(existing);
+        return;
+      }
+      const conn = attach(peer.connect(hostPeerId, { reliable: true }));
+      conn.on("open", () => {
+        if (disposed) return;
+        ocPeersRef.current.set(hostPeerId, peer);
+        introduce(conn);
+      });
+    };
+
+    peer.on("open", () => {
+      if (disposed) return;
+      setOcBusy("");
+      dialHost();
+    });
+    peer.on("connection", (conn) => {
+      if (disposed) return;
+      attach(conn);
+    });
+    peer.on("error", (error) => {
+      if (disposed) return;
+      if (error.type === "peer-unavailable") setOcBusy("Host is offline — retrying.");
+      else if (error.type === "unavailable-id") setOcBusy("This room is hosted elsewhere — retrying.");
+    });
+
+    const retry = window.setInterval(() => {
+      if (disposed) return;
+      if (isRoomOwner) return;
+      dialHost();
+    }, 12000);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(retry);
+      if (ocPeersRef.current.get(hostPeerId)?.id === peer.id) ocPeersRef.current.delete(hostPeerId);
+      try { peer.destroy(); } catch { /* ignore */ }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active?.id, ocRoom?.id, ocRoom?.code, ocIsOwner]);
+
+  useEffect(() => {
+    const node = ocFeedRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [ocMessages.length, ocActiveRoomId]);
+
+  /* --------------------------- open chat actions -------------------------- */
+
+  const ocCreateRoom = (name: string, topic: string, rules: string) => {
+    if (!active) return;
+    if (ocJoinedRooms.length >= OPEN_CHAT_MAX_ROOMS_PER_USER) {
+      setOcHint(`You can join up to ${OPEN_CHAT_MAX_ROOMS_PER_USER} rooms on one identity.`);
+      return;
+    }
+    const code = makeCode();
+    const seatId = uid();
+    const room: OpenChatRoom = {
+      id: code,
+      name,
+      topic,
+      code,
+      ownerId: seatId,
+      members: [{ id: seatId, peerId: `chsyp-oc-${code}`, role: "owner", userNumber: 1, joinedAt: Date.now() }],
+      rules,
+      bannedWords: [],
+      createdAt: Date.now(),
+    };
+    ocMutate((current) => {
+      current.rooms[code] = room;
+      current.membership[code] = { memberId: seatId, userNumber: 1, peerId: room.members[0].peerId };
+      current.messages[code] = [{
+        id: uid(),
+        roomId: code,
+        seatId: "",
+        userNumber: 0,
+        text: `Room created. Share code ${code} to invite people.`,
+        kind: "system",
+        sentAt: Date.now(),
+      }];
+    });
+    setOcActiveRoomId(code);
+    setOcLobbyOpen(false);
+    setOcHint("");
+  };
+
+  const ocJoinRoom = (rawCode: string) => {
+    if (!active) return;
+    const code = normalizeRoomCode(rawCode);
+    if (!isValidRoomCode(code)) {
+      setOcHint("Enter the 6-character room code.");
+      return;
+    }
+    if (activeOpenChat.rooms[code]) {
+      setOcActiveRoomId(code);
+      setOcLobbyOpen(false);
+      return;
+    }
+    if (ocJoinedRooms.length >= OPEN_CHAT_MAX_ROOMS_PER_USER) {
+      setOcHint(`You can join up to ${OPEN_CHAT_MAX_ROOMS_PER_USER} rooms on one identity.`);
+      return;
+    }
+    setOcBusy("Looking for that room…");
+    ocMutate((current) => {
+      current.rooms[code] = {
+        id: code,
+        name: `Room ${code}`,
+        topic: "",
+        code,
+        ownerId: "",
+        members: [],
+        rules: "",
+        bannedWords: [],
+        createdAt: Date.now(),
+      };
+      current.messages[code] = [];
+    });
+    setOcActiveRoomId(code);
+    setOcLobbyOpen(false);
+  };
+
+  const ocSendMessage = (raw: string) => {
+    const text = raw.trim();
+    if (!ocRoom || !ocMembership || !active) return;
+    const state = activeOpenChat;
+    if ((state.bans[ocRoom.id] ?? []).includes(ocMembership.peerId)) {
+      setOcHint("You are banned from this room.");
+      return;
+    }
+    if (!text) return;
+    if (text.length > MSG_LIMIT_LONG) {
+      setOcHint(`Open Chat messages are limited to ${MSG_LIMIT_LONG} characters.`);
+      return;
+    }
+    const wait = slowModeWaitMs(state.lastSentAt[ocRoom.id] ?? 0, Date.now(), true);
+    if (wait > 0) {
+      setOcHint(`Slow mode: wait ${Math.ceil(wait / 1000)}s before sending again.`);
+      return;
+    }
+
+    const message: OpenChatMessage = {
+      id: uid(),
+      roomId: ocRoom.id,
+      seatId: ocMembership.memberId,
+      userNumber: ocMembership.userNumber,
+      text: maskBannedWords(text, ocRoom.bannedWords),
+      kind: "text",
+      sentAt: Date.now(),
+    };
+    ocAppendMessage(ocRoom.id, message);
+    ocMutate((current) => {
+      current.lastSentAt[ocRoom.id] = Date.now();
+    });
+    setOcComposerText("");
+    ocBroadcast(ocRoom.id, { type: "oc-msg", roomCode: ocRoom.id, message });
+  };
+
+  const ocPromote = (seatId: string) => {
+    if (!ocRoom || !ocIsOwner) return;
+    if (!canPromoteToAdmin(ocRoom)) {
+      setOcHint(`Administrator limit reached (${OPEN_CHAT_MAX_ADMINS}).`);
+      return;
+    }
+    const target = ocRoom.members.find((member) => member.id === seatId);
+    if (!target || target.role !== "member") return;
+    const nextRoom: OpenChatRoom = {
+      ...ocRoom,
+      members: ocRoom.members.map((member) =>
+        member.id === seatId ? { ...member, role: "admin" as const } : member
+      ),
+    };
+    ocMutate((current) => {
+      current.rooms[ocRoom.id] = nextRoom;
+    });
+    ocSystemNotice(ocRoom.id, `${anonymousLabel(target.userNumber)} became an administrator.`);
+    ocBroadcast(ocRoom.id, roomToSyncPayload(nextRoom));
+  };
+
+  const ocDemote = (seatId: string) => {
+    if (!ocRoom || !ocIsOwner) return;
+    const target = ocRoom.members.find((member) => member.id === seatId);
+    if (!target || target.role !== "admin") return;
+    const nextRoom: OpenChatRoom = {
+      ...ocRoom,
+      members: ocRoom.members.map((member) =>
+        member.id === seatId ? { ...member, role: "member" as const } : member
+      ),
+    };
+    ocMutate((current) => {
+      current.rooms[ocRoom.id] = nextRoom;
+    });
+    ocSystemNotice(ocRoom.id, `${anonymousLabel(target.userNumber)} is no longer an administrator.`);
+    ocBroadcast(ocRoom.id, roomToSyncPayload(nextRoom));
+  };
+
+  const ocKick = (seatId: string) => {
+    if (!ocRoom || !ocCanModerate) return;
+    if (seatId === ocMySeatId) return;
+    const target = ocRoom.members.find((member) => member.id === seatId);
+    if (!target) return;
+    // Ban the peer id so the same device cannot walk straight back in.
+    ocMutate((current) => {
+      const list = current.bans[ocRoom.id] ?? [];
+      if (!list.includes(target.peerId)) {
+        current.bans[ocRoom.id] = [...list, target.peerId].slice(-500);
+      }
+    });
+    ocRemoveSeat(ocRoom.id, seatId, ocIsOwner ? "was removed by the Owner" : "was removed by an administrator");
+  };
+
+  const ocUpdateSettings = (patch: {
+    name?: string;
+    topic?: string;
+    rules?: string;
+    bannedWords?: string[];
+  }) => {
+    if (!ocRoom || !ocCanModerate) return;
+    const nextRoom: OpenChatRoom = {
+      ...ocRoom,
+      name: patch.name ?? ocRoom.name,
+      topic: patch.topic ?? ocRoom.topic,
+      rules: patch.rules ?? ocRoom.rules,
+      bannedWords: patch.bannedWords ? normalizeBannedWords(patch.bannedWords) : ocRoom.bannedWords,
+    };
+    ocMutate((current) => {
+      current.rooms[ocRoom.id] = nextRoom;
+    });
+    ocSyncRoom(ocRoom.id);
+    setOcSettingsOpen(false);
+    setOcHint("Room settings updated.");
+  };
+
+  const ocLeaveRoom = () => {
+    if (!ocRoom || !ocMembership) return;
+    const seat = ocMembership.memberId;
+    ocBrowserBroadcastLeave(ocRoom.id, seat);
+    if (ocIsOwner) {
+      const remaining = ocRoom.members.filter((member) => member.id !== seat);
+      if (remaining.length > 0) {
+        const { room: nextRoom } = removeRoomMember(ocRoom, seat);
+        ocMutate((current) => {
+          current.rooms[ocRoom.id] = nextRoom;
+        });
+        ocBroadcast(ocRoom.id, roomToSyncPayload(nextRoom));
+      }
+    } else {
+      // Remove our seat from the roster we already hold, then tell the host.
+      const nextRoom: OpenChatRoom = { ...ocRoom, members: ocRoom.members.filter((m) => m.id !== seat) };
+      ocMutate((current) => {
+        current.rooms[ocRoom.id] = nextRoom;
+      });
+      ocSendToSeat(ocRoom.id, ocRoom.members.find((m) => m.role === "owner")?.peerId ?? "", {
+        type: "oc-leave",
+        roomCode: ocRoom.id,
+        seatId: seat,
+        peerId: ocMembership.peerId,
+      });
+      ocBroadcast(ocRoom.id, roomToSyncPayload(nextRoom));
+    }
+    ocLeaveRoomLocally(ocRoom.id, "You left the room.");
+  };
+
+  const ocDeleteRoom = () => {
+    if (!ocRoom || !ocIsOwner) return;
+    ocBroadcast(ocRoom.id, { type: "oc-remove", roomCode: ocRoom.id, seatId: "" });
+    ocLeaveRoomLocally(ocRoom.id, "Room deleted.");
+  };
+
+  /** Announces the leave to the host before the transport tears down. */
+  const ocBrowserBroadcastLeave = (roomId: string, seatId: string) => {
+    const room = ocRoomSnapshot(roomId);
+    if (!room) return;
+    const hostSeat = room.members.find((member) => member.role === "owner");
+    if (!hostSeat) return;
+    const conn = ocConnectionTo(hostSeat.peerId);
+    if (conn) {
+      conn.send({
+        packet: { type: "oc-leave", roomCode: roomId, seatId, peerId: "" } satisfies OpenChatPacket,
+        from: activeIdRef.current,
+      });
+    }
+  };
 
   /* -------------------------------- transport ----------------------------- */
 
@@ -2707,11 +3805,19 @@ function App() {
     copyText(text).then((ok) => notify(ok ? label : "Copying is blocked in this browser"));
   };
 
+  /** Records Terms acceptance for a brand-new identity at creation time. */
+  const recordTermsFor = (accountId: string) => {
+    const next = acceptTerms(loadTerms().records, accountId);
+    setTerms(next);
+    saveTerms(next);
+  };
+
   const createFirstAccount = (profile: Profile) => {
     mutate((draft) => {
       draft.accounts.push(profile);
       ensureOwnerBuckets(draft, profile.id);
     });
+    if (onboardingTermsAccepted) recordTermsFor(profile.id);
     setActiveId(profile.id);
   };
 
@@ -2721,6 +3827,9 @@ function App() {
       draft.accounts.push(profile);
       ensureOwnerBuckets(draft, profile.id);
     });
+    // The create dialog requires its own consent checkbox, so record it here
+    // rather than prompting a second time straight afterwards.
+    recordTermsFor(profile.id);
     setActiveId(profile.id);
     setModal(null);
     notify("New identity created on this device.");
@@ -2797,6 +3906,8 @@ function App() {
     connectionsRef.current.clear();
     [STORAGE_KEY, DRAFTS_KEY, READ_KEY, THEME_KEY, LINKS_KEY, LONG_MSG_KEY, SHOW_ICONS_KEY].forEach((key) => safeStorageRemove(key));
     safeSessionRemove(SESSION_KEY);
+    removeTerms();
+    setTerms({ version: 1, records: [] });
     setData(emptyData());
     setDrafts({});
     setReadState({});
@@ -3398,6 +4509,8 @@ function App() {
           theme={theme}
           onTheme={setTheme}
           onTransfer={() => setModal("transfer-receive")}
+          termsAccepted={onboardingTermsAccepted}
+          onAcceptTerms={() => setOnboardingTermsAccepted(true)}
         />
         <AnimatePresence>
           {modal === "transfer-receive" && (
@@ -3426,6 +4539,10 @@ function App() {
   const conversationProfile = selectedFriend ?? (selectedGroup ? { nickname: selectedGroup.name, color: "#171A21" } : null);
   const chatLimit = selectedGroup ? selectedGroup.members.length * GROUP_PER_MEMBER : DIRECT_LIMIT;
   const composerLocked = Boolean(selectedFriend && selectedFriend.relation !== "active");
+  const ocAvailable = Boolean(active);
+  // Read-only gate shown when this identity has not accepted the current Terms
+  // (a restored backup, or new Terms). Declining leaves the app read-only.
+  const termsGateOpen = !termsSatisfied;
   const theirReceipt = selectedFriend ? data.receipts[active.id]?.[selectedFriend.id] ?? 0 : 0;
 
   const typingNow = Object.entries(typing).filter(([, info]) => info.chatId === selectedChatId && Date.now() - info.at <= 4000);
@@ -3436,7 +4553,24 @@ function App() {
     : "";
 
   return (
-    <main className="app-shell">
+    <main className={termsGateOpen ? "app-shell app-locked" : "app-shell"}>
+      {termsGateOpen && (
+        <div className="terms-lock" role="region" aria-label="Terms of Service required">
+          <div className="terms-lock-card">
+            <ScrollText size={20} />
+            <div>
+              <strong>Accept the Terms of Service to continue</strong>
+              <p>
+                This identity has not accepted Terms version {TERMS_VERSION} yet. Chasy P stays
+                read-only until you agree.
+              </p>
+              <button className="primary-button small" onClick={() => setTermsReview(true)}>
+                Read and accept
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <aside className={`sidebar ${mobileChat ? "mobile-hidden" : ""}`}>
         <div className="sidebar-topbar">
           <BrandMark compact />
@@ -3486,10 +4620,56 @@ function App() {
           <div className="list-tabs">
             <button className={section === "friends" ? "active" : ""} onClick={() => setSection("friends")}><MessageCircle size={16} /> Friends <span>{friends.length}</span></button>
             <button className={section === "groups" ? "active" : ""} onClick={() => setSection("groups")}><Users size={16} /> Groups <span>{groups.length}</span></button>
+            <button className={section === "open" ? "active" : ""} onClick={() => setSection("open")}><Radio size={16} /> Open <span>{ocJoinedRooms.length}</span></button>
           </div>
         </div>
 
-        <div className="conversation-list" aria-label={section === "friends" ? "Friend list" : "Group list"}>
+        <div
+          className="conversation-list"
+          aria-label={section === "friends" ? "Friend list" : section === "groups" ? "Group list" : "Open Chat rooms"}
+        >
+          {section === "open" && (
+            <button className="new-group-button oc-new-room" onClick={() => setOcLobbyOpen(true)}>
+              <Plus size={17} /> Create or join a room
+            </button>
+          )}
+          {section === "open" && ocJoinedRooms.map((room) => {
+            const membership = activeOpenChat.membership[room.id];
+            const last = activeOpenChat.messages[room.id]?.at(-1);
+            const online = room.members.length;
+            return (
+              <button
+                key={room.id}
+                className={ocActiveRoomId === room.id ? "conversation-row active" : "conversation-row"}
+                onClick={() => {
+                  setOcActiveRoomId(room.id);
+                  setOcHint("");
+                  setMobileChat(true);
+                }}
+              >
+                <div className="group-avatar oc-room-avatar"><Radio size={17} /></div>
+                <span className="row-content">
+                  <span className="row-title">
+                    <strong>{room.name}</strong>
+                    <span className="row-meta">
+                      <time>{last ? formatListTime(last.sentAt) : ""}</time>
+                      <span className="oc-count-badge">{online}/{OPEN_CHAT_MAX_MEMBERS}</span>
+                    </span>
+                  </span>
+                  <span className="row-preview">
+                    {last
+                      ? `${last.kind === "system" ? "" : `${anonymousLabel(last.userNumber)}: `}${last.text}`
+                      : room.topic || `Code ${room.code} · waiting for people to join`}
+                  </span>
+                  <span className="row-chips">
+                    {membership && room.members.find((m) => m.id === membership.memberId)?.role === "owner" && (
+                      <span className="oc-owner-chip"><Crown size={9} /> Owner</span>
+                    )}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
           {section === "friends" && filteredFriends.map((friend) => {
             const isOnline = onlinePeers.has(friend.peerId) && friend.relation === "active";
             const isAway = isOnline && peerHidden[friend.peerId] === true;
@@ -3565,6 +4745,16 @@ function App() {
               </button>
             );
           })}
+          {section === "open" && ocJoinedRooms.length === 0 && (
+            <div className="empty-list">
+              <Radio size={24} />
+              <strong>No rooms yet</strong>
+              <p>Open Chat rooms are anonymous. Create one, or join with a 6-character code.</p>
+              <button className="text-button" onClick={() => setOcLobbyOpen(true)}>
+                <Plus size={15} /> Create or join a room
+              </button>
+            </div>
+          )}
           {((section === "friends" && filteredFriends.length === 0) || (section === "groups" && filteredGroups.length === 0)) && (
             <div className="empty-list">
               {section === "friends" ? <UserPlus size={24} /> : <Users size={24} />}
@@ -3589,11 +4779,139 @@ function App() {
             </motion.button>
           )}
         </AnimatePresence>
-        <button className="new-group-button" onClick={() => setModal("group")}><Plus size={17} /> New group</button>
+        <button
+          className="new-group-button"
+          onClick={() => (section === "open" ? setOcLobbyOpen(true) : setModal("group"))}
+        >
+          <Plus size={17} /> {section === "open" ? "New Open Chat room" : "New group"}
+        </button>
       </aside>
 
       <section className={`chat-pane ${mobileChat ? "mobile-visible" : ""}`}>
-        {!selectedFriend && !selectedGroup ? (
+        {section === "open" ? (
+          ocRoom ? (
+            <>
+              <header className="chat-header">
+                <button
+                  className="icon-button mobile-back"
+                  onClick={ocBackToRooms}
+                  aria-label="Back to rooms"
+                >
+                  <ArrowLeft size={20} />
+                </button>
+                <div className="group-avatar header-group"><Radio size={18} /></div>
+                <div className="chat-heading">
+                  <h1>{ocRoom.name}</h1>
+                  <p className={ocRoom.members.length > 0 ? "online-copy" : ""}>
+                    <Wifi size={12} /> {ocRoom.members.length}/{OPEN_CHAT_MAX_MEMBERS} members ·{" "}
+                    {adminCount(ocRoom)}/{OPEN_CHAT_MAX_ADMINS} admins · code {ocRoom.code}
+                  </p>
+                </div>
+                <button className="icon-button" onClick={() => setOcRulesOpen(true)} aria-label="Room rules"><ScrollText size={18} /></button>
+                <button className="icon-button" onClick={() => setOcMembersOpen(true)} aria-label="Members"><Users size={19} /></button>
+                <button className="icon-button" onClick={() => setOcSettingsOpen(true)} aria-label="Room settings"><Settings size={19} /></button>
+              </header>
+
+              {ocRoom.topic && <p className="oc-topic-strip">{ocRoom.topic}</p>}
+              {ocRoom.rules && (
+                <button className="oc-rules-strip" onClick={() => setOcRulesOpen(true)}>
+                  <ScrollText size={12} /> Room rules apply — tap to read
+                </button>
+              )}
+              {ocHint && <p className="oc-hint-strip">{ocHint}</p>}
+
+              <div className="message-scroll oc-feed" ref={ocFeedRef}>
+                {ocRoom.members.length === 0 && (
+                  <div className="conversation-intro">
+                    <div className="group-avatar intro-group"><Radio size={26} /></div>
+                    <h2>Connecting…</h2>
+                    <p>
+                      Waiting for the room host. Open Chat rooms live only while at least one
+                      participant has Chasy P open.
+                    </p>
+                    <button className="secondary-button" onClick={ocBackToRooms}>
+                      Back to rooms
+                    </button>
+                  </div>
+                )}
+                {ocMessages.map((message, index) => {
+                  const previous = ocMessages[index - 1];
+                  const showDate =
+                    !previous ||
+                    new Date(previous.sentAt).toDateString() !== new Date(message.sentAt).toDateString();
+                  if (message.kind === "system") {
+                    return (
+                      <div key={message.id}>
+                        {showDate && <div className="date-divider"><span>{formatDateDivider(message.sentAt)}</span></div>}
+                        <div className="oc-system-notice"><Info size={12} /> {message.text}</div>
+                      </div>
+                    );
+                  }
+                  const mine = message.seatId === ocMySeatId;
+                  const role = ocRoom.members.find((member) => member.id === message.seatId)?.role;
+                  return (
+                    <div key={message.id}>
+                      {showDate && <div className="date-divider"><span>{formatDateDivider(message.sentAt)}</span></div>}
+                      <div className={`oc-message ${mine ? "mine" : ""}`}>
+                        <div className={`oc-message-head ${role ?? "member"}`}>
+                          {anonymousLabel(message.userNumber)}
+                          {role === "owner" && <span className="oc-role-tag owner"><Crown size={9} /> Owner</span>}
+                          {role === "admin" && <span className="oc-role-tag admin"><Shield size={9} /> Admin</span>}
+                          {mine && <span className="oc-role-tag you">you</span>}
+                          <time>{formatTime(message.sentAt)}</time>
+                        </div>
+                        <p className="oc-message-body">{message.text}</p>
+                      </div>
+                    </div>
+                  );
+                })}
+                <div />
+              </div>
+
+              <form
+                className="composer"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  ocSendMessage(ocComposerText);
+                }}
+              >
+                <div className="composer-field">
+                  <input
+                    value={ocComposerText}
+                    onChange={(event) => setOcComposerText(event.target.value.slice(0, MSG_LIMIT_LONG))}
+                    placeholder={`Message as ${anonymousLabel(ocMembership?.userNumber ?? 1)}`}
+                    aria-label="Open Chat message"
+                  />
+                  <span className={ocComposerText.length >= MSG_LIMIT_LONG ? "at-limit" : ""}>
+                    {ocComposerText.length}/{MSG_LIMIT_LONG}
+                  </span>
+                </div>
+                <button
+                  className="send-button"
+                  disabled={!ocComposerText.trim()}
+                  aria-label="Send message"
+                >
+                  <Send size={18} />
+                </button>
+              </form>
+            </>
+          ) : (
+            <div className="empty-conversation">
+              <motion.div className="empty-signal" animate={{ scale: [1, 1.04, 1] }} transition={{ duration: 3.8, repeat: Infinity }}>
+                <Radio size={37} />
+              </motion.div>
+              <p className="overline">Open Chat</p>
+              <h2>Anonymous rooms.</h2>
+              <p>
+                Anyone with a room code can join. Everyone appears as “User: N”, and Owners can
+                appoint up to {OPEN_CHAT_MAX_ADMINS} administrators per room.
+              </p>
+              <button className="secondary-button desktop-empty-action" onClick={() => setOcLobbyOpen(true)}>
+                <Plus size={17} /> Create or join a room
+              </button>
+            </div>
+          )
+        ) : !selectedFriend && !selectedGroup ? (
           <div className="empty-conversation">
             <motion.div className="empty-signal" animate={{ scale: [1, 1.04, 1] }} transition={{ duration: 3.8, repeat: Infinity }}><MessageCircle size={37} /></motion.div>
             <p className="overline">Your private space</p>
@@ -3838,6 +5156,8 @@ function App() {
             onImport={() => setModal("import")}
             onTransfer={() => setModal("transfer-send")}
             onEraseDevice={() => setModal("erase-device")}
+            onShowTerms={() => setTermsReview(true)}
+            termsAccepted={termsSatisfied}
           />
         )}
         {modal === "timed-out-deletions" && (
@@ -3951,6 +5271,51 @@ function App() {
               <button className="primary-button wide" disabled={!importText.trim()} onClick={() => applyImport(importText)}>Import from text</button>
             </div>
           </Modal>
+        )}
+        {ocAvailable && ocLobbyOpen && (
+          <OpenChatLobby
+            onClose={() => setOcLobbyOpen(false)}
+            onCreate={ocCreateRoom}
+            onJoin={ocJoinRoom}
+            joinedRooms={ocJoinedRooms}
+            onOpenRoom={(roomId) => {
+              setOcActiveRoomId(roomId);
+              setOcLobbyOpen(false);
+              setMobileChat(true);
+            }}
+            busy={ocBusy}
+          />
+        )}
+        {ocAvailable && ocSettingsOpen && ocRoom && (
+          <OpenChatSettingsDialog
+            room={ocRoom}
+            myMember={ocMyMember}
+            onClose={() => setOcSettingsOpen(false)}
+            onSave={ocUpdateSettings}
+            onCopy={handleCopy}
+            onLeave={ocLeaveRoom}
+            onDelete={ocDeleteRoom}
+          />
+        )}
+        {ocAvailable && ocMembersOpen && ocRoom && (
+          <OpenChatMembersDialog
+            room={ocRoom}
+            myMember={ocMyMember}
+            onClose={() => setOcMembersOpen(false)}
+            onPromote={ocPromote}
+            onDemote={ocDemote}
+            onKick={ocKick}
+          />
+        )}
+        {ocAvailable && ocRulesOpen && ocRoom && (
+          <OpenChatRulesDialog room={ocRoom} onClose={() => setOcRulesOpen(false)} />
+        )}
+        {ocAvailable && termsReview && (
+          <TermsDialog
+            mode={termsNeedsUpdate ? "update" : "onboarding"}
+            onAccept={handleAcceptTerms}
+            onClose={() => setTermsReview(false)}
+          />
         )}
         {modal === "about" && (
           <Modal onClose={() => setModal(null)} className="medium-modal" labelledBy="modal-title">

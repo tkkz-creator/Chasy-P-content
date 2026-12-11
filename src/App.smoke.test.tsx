@@ -1,0 +1,312 @@
+import { describe, expect, it, beforeEach, vi } from "vitest";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+
+/**
+ * Framer Motion's <AnimatePresence mode="wait"> only mounts the next child once
+ * the exit animation completes, which never resolves without a real compositor.
+ * Stubbing it lets these tests exercise our own state machine instead of
+ * animation timing; the components are unchanged.
+ */
+vi.mock("framer-motion", async () => {
+  const React = await import("react");
+  // Cache one component per tag: returning a fresh component type on each
+  // access would remount the subtree and invalidate DOM references.
+  const cache = new Map<string, unknown>();
+  const motion = new Proxy(
+    {},
+    {
+      get: (_target, tag) => {
+        if (typeof tag !== "string") return undefined;
+        if (cache.has(tag)) return cache.get(tag);
+        const component = React.forwardRef((props: Record<string, unknown>, ref: unknown) => {
+          const {
+            children,
+            initial: _initial,
+            animate: _animate,
+            exit: _exit,
+            transition: _transition,
+            whileHover: _whileHover,
+            whileTap: _whileTap,
+            layout: _layout,
+            layoutId: _layoutId,
+            variants: _variants,
+            ...rest
+          } = props;
+          return React.createElement(tag, { ...rest, ref }, children as React.ReactNode);
+        });
+        cache.set(tag, component);
+        return component;
+      },
+    }
+  );
+  const AnimatePresence = ({ children }: { children: React.ReactNode }) =>
+    React.createElement(React.Fragment, null, children);
+  return { motion, AnimatePresence, useReducedMotion: () => false };
+});
+
+const { default: App } = await import("./App");
+
+/**
+ * Smoke tests: mount the real App and drive the first-run and Open Chat flows.
+ * These catch render-time crashes and wiring mistakes that unit tests miss.
+ */
+
+let container: HTMLDivElement;
+let root: Root;
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  document.body.innerHTML = "";
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+const flush = async () => {
+  await act(async () => {
+    await Promise.resolve();
+  });
+};
+
+const findButton = (label: string): HTMLButtonElement | undefined =>
+  Array.from(document.querySelectorAll("button")).find((button) =>
+    (button.textContent ?? "").replace(/\s+/g, " ").trim().includes(label)
+  );
+
+const click = async (element: HTMLElement | undefined) => {
+  expect(element).toBeTruthy();
+  await act(async () => {
+    element!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await flush();
+};
+
+/**
+ * React installs its own `value` setter on the instance, so bypass it through
+ * the native prototype setter before dispatching, or React sees no change.
+ */
+const setNativeValue = (element: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+  const prototype =
+    element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, "value");
+  descriptor?.set?.call(element, value);
+};
+
+const setInput = async (input: HTMLInputElement, value: string) => {
+  await act(async () => {
+    setNativeValue(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await flush();
+};
+
+const setTextarea = async (input: HTMLTextAreaElement, value: string) => {
+  await act(async () => {
+    setNativeValue(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await flush();
+};
+
+/**
+ * Toggles a checkbox with a synthetic click. `.click()` cannot be used here:
+ * happy-dom's label activation toggles the input a second time, which React
+ * then observes as "unchanged".
+ */
+const toggleCheckbox = async (input: HTMLInputElement) => {
+  await act(async () => {
+    input.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await flush();
+};
+
+const createIdentity = async (nickname: string) => {
+  await click(findButton("Set up Chasy P"));
+  const nicknameInput = document.getElementById("nickname") as HTMLInputElement;
+  await setInput(nicknameInput, nickname);
+  await click(findButton("Continue"));
+  expect(document.querySelector(".consent-list")).toBeTruthy();
+  const boxes = Array.from(document.querySelectorAll<HTMLInputElement>('.consent-row input[type="checkbox"]'));
+  expect(boxes).toHaveLength(4); // age, risk, availability, Terms
+  for (const box of boxes) {
+    await toggleCheckbox(box);
+  }
+  await click(findButton("Agree and enter"));
+};
+
+describe("Terms of Service gate", () => {
+  it("blocks entry until the Terms are accepted", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+
+    await click(findButton("Set up Chasy P"));
+    expect(document.getElementById("nickname")).toBeTruthy();
+    await setInput(document.getElementById("nickname") as HTMLInputElement, "tester");
+    await click(findButton("Continue"));
+
+    // Entry is impossible while the Terms box is unchecked.
+    const boxes = Array.from(document.querySelectorAll<HTMLInputElement>('.consent-row input[type="checkbox"]'));
+    for (const box of boxes.slice(0, 3)) {
+      await toggleCheckbox(box);
+    }
+    expect(findButton("Agree and enter")?.disabled).toBe(true);
+
+    await toggleCheckbox(boxes[3]!);
+    expect(findButton("Agree and enter")?.disabled).toBe(false);
+    await click(findButton("Agree and enter"));
+    expect(document.querySelector(".app-shell")).toBeTruthy();
+
+    const stored = JSON.parse(localStorage.getItem("chsyp-terms-v1")!);
+    expect(stored.records).toHaveLength(1);
+    expect(stored.records[0].termsVersion).toBe(1);
+  });
+
+  it("can be read from onboarding without leaving it", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await click(findButton("Set up Chasy P"));
+    await setInput(document.getElementById("nickname") as HTMLInputElement, "reader");
+    await click(findButton("Continue"));
+    await click(findButton("Read the full"));
+    expect(document.body.textContent).toContain("Open Chat is public");
+    await click(findButton("Close"));
+    expect(document.querySelector(".consent-list")).toBeTruthy();
+    expect(document.querySelector(".terms-modal")).toBeNull();
+  });
+
+  it("records acceptance for each identity created in-app, without re-prompting", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+
+    await click(document.querySelector(".identity-button") as HTMLElement);
+    await click(findButton("New identity"));
+    await setInput(document.getElementById("nickname") as HTMLInputElement, "second");
+    const consent = document.querySelector<HTMLInputElement>(".mini-consent input")!;
+    await toggleCheckbox(consent);
+    await click(findButton("Create identity"));
+
+    // The create dialog carries its own consent checkbox, so the new identity
+    // is covered and is not interrupted by a second gate.
+    expect(document.querySelector(".terms-modal")).toBeNull();
+    const stored = JSON.parse(localStorage.getItem("chsyp-terms-v1")!);
+    expect(stored.records).toHaveLength(2);
+  });
+
+  it("keeps a restored identity read-only until it accepts", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+
+    // Simulate importing a backup from a device that predates the Terms.
+    const backup = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    backup.accounts[0].nickname = "imported";
+    localStorage.setItem("chsyp-local-v1", JSON.stringify(backup));
+    localStorage.removeItem("chsyp-terms-v1");
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+
+    // The app opens behind a read-only lock instead of a blocking dialog.
+    expect(document.querySelector(".app-shell.app-locked")).toBeTruthy();
+    expect(document.body.textContent).toContain("read-only");
+    expect(document.querySelector(".terms-modal")).toBeNull();
+
+    await click(findButton("Read and accept"));
+    expect(document.body.textContent).toContain("Open Chat is public");
+    const consent = document.querySelector<HTMLInputElement>(".terms-consent input")!;
+    await toggleCheckbox(consent);
+    await click(findButton("Accept and continue"));
+
+    expect(document.querySelector(".app-locked")).toBeNull();
+    expect(document.querySelector(".terms-modal")).toBeNull();
+  });
+});
+
+describe("Open Chat", () => {
+  it("creates a room and shows anonymous User: 1", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+
+    await click(findButton("Open"));
+    await click(findButton("Create or join a room"));
+
+    await setInput(document.getElementById("oc-name") as HTMLInputElement, "Night Room");
+    await setTextarea(document.getElementById("oc-rules") as HTMLTextAreaElement, "Be kind.");
+    await click(findButton("Create room as Owner"));
+
+    expect(document.body.textContent).toContain("Night Room");
+    expect(document.body.textContent).toContain("Room created.");
+    expect(document.body.textContent).toContain("1/500 members");
+    // Anonymous seat label lives in the composer placeholder, not in text.
+    const composer = document.querySelector(".composer input") as HTMLInputElement;
+    expect(composer.placeholder).toBe("Message as User: 1");
+  });
+
+  it("removes a room from the list when the Owner deletes it", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+    await click(findButton("Open"));
+    await click(findButton("Create or join a room"));
+    await setInput(document.getElementById("oc-name") as HTMLInputElement, "Temporary");
+    await click(findButton("Create room as Owner"));
+
+    await click(document.querySelector('[aria-label="Room settings"]') as HTMLElement);
+    await click(findButton("Delete room"));
+
+    expect(document.body.textContent).toContain("No rooms yet");
+    expect(document.querySelector(".conversation-row")).toBeNull();
+  });
+
+  it("masks banned words typed into the room", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+    await click(findButton("Open"));
+    await click(findButton("Create or join a room"));
+    await setInput(document.getElementById("oc-name") as HTMLInputElement, "Rules Room");
+    await click(findButton("Create room as Owner"));
+
+    // Ban a word through the room settings dialog.
+    await click(document.querySelector('[aria-label="Room settings"]') as HTMLElement);
+    await setInput(
+      document.querySelector('.oc-word-input input') as HTMLInputElement,
+      "spam"
+    );
+    await click(findButton("Add"));
+    await click(findButton("Save room settings"));
+
+    const composer = document.querySelector(".composer input") as HTMLInputElement;
+    await setInput(composer, "buy spam now please");
+    await click(document.querySelector('.send-button') as HTMLElement);
+
+    const bodies = Array.from(document.querySelectorAll(".oc-message-body")).map((n) => n.textContent);
+    expect(bodies).toContain("buy ***** now please");
+  });
+});
