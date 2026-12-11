@@ -737,5 +737,10 @@ export const en: Catalogue = {
   "messages.backToList": "Back to list",
   "messages.cancelSelection": "Cancel selection",
   "messages.clearSearch": "Clear search",
+  "messages.actionsTitle": "Message actions",
+  "messages.replyHint": "Quote this message in your next one.",
+  "messages.copyHint": "Put the text on the clipboard.",
+  "messages.deleteForEveryone": "Remove it from this device and ask others to drop it.",
+  "messages.deletedParent": "Message deleted",
   "messages.requiresBothOnline": "Requires approval from both people.",
 }

@@ -77,6 +77,13 @@ import {
   type SquareRow,
 } from "./lib/square";
 import { openChatLabel } from "./lib/nickname";
+import {
+  previewText,
+  replyFields,
+  replyPreview,
+  toReplyDraft,
+  type ReplyDraft,
+} from "./lib/replies";
 import { LOCALES, LOCALE_LABELS, type Locale } from "./i18n";
 import { tGlobal } from "./i18n";
 import {
@@ -92,6 +99,7 @@ import {
   ChevronDown,
   Clock,
   Copy,
+  CornerDownRight,
   Crown,
   Database,
   DoorOpen,
@@ -162,6 +170,10 @@ type ChatMessage = {
   sentAt: number;
   status: "queued" | "sent";
   pendingFor?: string[];
+  /** Id of the message this one quotes, for the inline reply preview. */
+  replyTo?: string;
+  /** Snapshot of the quoted author + text, so the quote survives deletion. */
+  replyPreview?: { senderName: string; text: string };
 };
 
 type Group = {
@@ -478,6 +490,16 @@ function normalizeMessageRecord(input: unknown, chatId: string): ChatMessage | n
     sentAt: safeTimestamp(record.sentAt),
     status: record.status === "queued" ? "queued" : "sent",
     pendingFor: pending,
+    replyTo: typeof record.replyTo === "string" ? safeId(record.replyTo) || undefined : undefined,
+    replyPreview:
+      record.replyPreview && typeof record.replyPreview === "object"
+        ? (() => {
+            const preview = record.replyPreview as Record<string, unknown>;
+            const senderName = safeString(preview.senderName, 40);
+            const text = safeString(preview.text, 200);
+            return senderName || text ? { senderName, text } : undefined;
+          })()
+        : undefined,
   };
 }
 
@@ -2205,6 +2227,10 @@ function App() {
   const [search, setSearch] = useState("");
   // Square hooks live here, above every early return, so the hook order is the
   // same on the onboarding screen (which returns before the shell renders).
+  // Long-press / right-click action sheet target and the pending quote.
+  const [messageActions, setMessageActions] = useState<ChatMessage | null>(null);
+  const [replyDraft, setReplyDraft] = useState<ReplyDraft | null>(null);
+  const longPressRef = useRef<{ timer: number; fired: boolean } | null>(null);
   const [squareBusy, setSquareBusy] = useState(false);
   const [squareError, setSquareError] = useState("");
   const [modal, setModal] = useState<
@@ -2262,6 +2288,7 @@ function App() {
   const connectToRef = useRef<((peerId: string) => DataConnection | null) | null>(null);
   const forceDialRef = useRef<Set<string>>(new Set());
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const composerInputRef = useRef<HTMLInputElement | null>(null);
   const messageScrollRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -4489,6 +4516,7 @@ function App() {
       kind,
       sentAt: Date.now(),
       status: "queued",
+      ...replyFields(replyDraft),
     };
 
     if (selectedFriend) {
@@ -4508,9 +4536,42 @@ function App() {
     setAtBottom(true);
   };
 
+  useEffect(() => {
+    setReplyDraft(null);
+  }, [selectedChatId]);
+
   const submitMessage = (event: FormEvent) => {
     event.preventDefault();
     sendMessage(messageText, "text");
+    setReplyDraft(null);
+  };
+
+  /**
+   * Opens the Reply / Copy / Delete sheet. Used by right-click on desktop and a
+   * ~500 ms press on touch, where a long press would otherwise start a text
+   * selection instead.
+   */
+  const startLongPress = (message: ChatMessage) => {
+    if (selectionMode) return;
+    longPressRef.current?.timer && window.clearTimeout(longPressRef.current.timer);
+    const timer = window.setTimeout(() => {
+      longPressRef.current = { timer: 0, fired: true };
+      setMessageActions(message);
+    }, 500);
+    longPressRef.current = { timer, fired: false };
+  };
+
+  const endLongPress = () => {
+    const current = longPressRef.current;
+    if (current?.timer) window.clearTimeout(current.timer);
+    longPressRef.current = null;
+  };
+
+  const beginReply = (message: ChatMessage) => {
+    if (!active) return;
+    setReplyDraft(toReplyDraft(message, t("common.you"), message.senderId === active.id));
+    setMessageActions(null);
+    composerInputRef.current?.focus();
   };
 
   const broadcastDeletions = (removed: ChatMessage[]) => {
@@ -5538,9 +5599,34 @@ function App() {
                       {selectionMode && <span className="bubble-check">{checked && <Check size={13} />}</span>}
                       <div
                         className={message.kind === "sticker" ? "message-bubble sticker" : "message-bubble"}
-                        onDoubleClick={() => !selectionMode && handleCopy(message.text, "Message copied")}
+                        onDoubleClick={() => !selectionMode && handleCopy(message.text, t("toast.messageCopied"))}
                         title={selectionMode ? undefined : t("messages.doubleClickCopy")}
+                        onContextMenu={(event) => {
+                          if (selectionMode) return;
+                          event.preventDefault();
+                          setMessageActions(message);
+                        }}
+                        onTouchStart={() => startLongPress(message)}
+                        onTouchEnd={endLongPress}
+                        onTouchMove={endLongPress}
+                        onTouchCancel={endLongPress}
                       >
+                        {message.replyTo && (() => {
+                          const quote = replyPreview(
+                            messages.find((item) => item.id === message.replyTo),
+                            message.replyPreview,
+                            t("messages.deletedParent")
+                          );
+                          return (
+                            <span className="reply-quote">
+                              <CornerDownRight size={11} />
+                              <span className="reply-quote-body">
+                                {quote.senderName && <strong>{quote.senderName}</strong>}
+                                <span>{quote.text}</span>
+                              </span>
+                            </span>
+                          );
+                        })()}
                         {showSender && <small className="sender-name">{message.senderName}</small>}
                         {message.kind === "text" ? (
                           <MessageText text={message.text} linksEnabled={linksEnabled && !selectionMode} />
@@ -5580,6 +5666,23 @@ function App() {
             </AnimatePresence>
 
             <form className="composer" onSubmit={submitMessage}>
+              {replyDraft && (
+                <div className="composer-reply">
+                  <CornerDownRight size={13} />
+                  <span className="composer-reply-copy">
+                    <strong>{replyDraft.senderName}</strong>
+                    <span>{replyDraft.text}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="icon-button tiny"
+                    onClick={() => setReplyDraft(null)}
+                    aria-label={t("messages.cancelReply")}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              )}
               <AnimatePresence>
                 {showEmoji && (
                   <EmojiPicker
@@ -5592,6 +5695,7 @@ function App() {
               <button type="button" className="icon-button composer-icon" onClick={() => setShowEmoji((open) => !open)} aria-label={t("emoji.open")}><Smile size={21} /></button>
               <div className="composer-field">
                 <input
+                  ref={composerInputRef}
                   value={messageText}
                   onChange={(event) => { updateDraft(event.target.value.slice(0, messageLimit)); sendTypingSignal(); }}
                   placeholder={composerLocked ? t("messages.composerLocked") : selectedFriend && !peerOnline ? t("messages.composerQueued") : t("messages.composer")}
@@ -5618,6 +5722,43 @@ function App() {
       />
 
       <AnimatePresence>
+        {messageActions && (
+          <Modal onClose={() => setMessageActions(null)} className="small-modal" labelledBy="message-actions-title">
+            <ModalHeader
+              title={t("messages.actionsTitle")}
+              subtitle={previewText(messageActions.text, 60)}
+              onClose={() => setMessageActions(null)}
+            />
+            <div className="action-list">
+              <button onClick={() => beginReply(messageActions)}>
+                <CornerDownRight size={18} />
+                <span>
+                  <strong>{t("messages.replyAction")}</strong>
+                  <small>{t("messages.replyHint")}</small>
+                </span>
+              </button>
+              <button onClick={() => { handleCopy(messageActions.text, t("toast.messageCopied")); setMessageActions(null); }}>
+                <Copy size={18} />
+                <span>
+                  <strong>{t("common.copy")}</strong>
+                  <small>{t("messages.copyHint")}</small>
+                </span>
+              </button>
+              {messageActions.senderId === active?.id && messageActions.kind !== "deletion-log" && (
+                <button
+                  className="danger-text"
+                  onClick={() => { deleteSingleMessage(messageActions); setMessageActions(null); }}
+                >
+                  <Trash2 size={18} />
+                  <span>
+                    <strong>{t("common.delete")}</strong>
+                    <small>{t("messages.deleteForEveryone")}</small>
+                  </span>
+                </button>
+              )}
+            </div>
+          </Modal>
+        )}
         {modal === "add" && <AddFriendDialog onClose={closeAddDialog} inviteCode={inviteCode} inviteStatus={inviteStatus} onGenerate={generateInvite} onJoin={joinInvite} onCopy={handleCopy} />}
         {modal === "account" && <CreateAccountDialog accounts={data.accounts} onClose={() => setModal(null)} onCreate={createAdditionalAccount} />}
         {modal === "edit-profile" && <EditProfileDialog account={active} accounts={data.accounts} onClose={() => setModal(null)} onSave={saveProfile} />}

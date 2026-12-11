@@ -1129,3 +1129,36 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 .square-sql summary { cursor: pointer; font-weight: 600; }
 .spinning { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* --------------------------------- replies -------------------------------- */
+.reply-quote {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  padding: 4px 8px;
+  margin-bottom: 4px;
+  border-left: 3px solid var(--accent, #4f8cff);
+  border-radius: 6px;
+  background: var(--panel-soft, rgba(0, 0, 0, .05));
+  font-size: 12px;
+  line-height: 1.35;
+  max-width: 100%;
+  color: var(--muted, #6b7280);
+}
+.reply-quote-body { display: grid; gap: 1px; min-width: 0; }
+.reply-quote-body strong { color: var(--text); font-size: 11px; }
+.reply-quote-body span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-reply {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  background: var(--panel-soft, rgba(0, 0, 0, .05));
+  border-left: 3px solid var(--accent, #4f8cff);
+  font-size: 12px;
+}
+.composer-reply-copy { display: grid; gap: 1px; min-width: 0; flex: 1; }
+.composer-reply-copy strong { font-size: 11px; }
+.composer-reply-copy span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted, #6b7280); }

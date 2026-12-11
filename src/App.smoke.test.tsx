@@ -444,3 +444,131 @@ describe("Public Square", () => {
     }
   });
 });
+
+describe("Replies", () => {
+  /** Seeds one sent message in the direct chat so the row can be interacted with. */
+  const seedDirectMessage = async () => {
+    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    const me = stored.accounts[0];
+    const friendId = "friend-1";
+    const now = Date.now();
+    stored.friends[me.id] = [
+      {
+        id: friendId,
+        peerId: "peer-1",
+        nickname: "Yuki",
+        bio: "",
+        color: "#334455",
+        createdAt: now,
+        addedAt: now,
+        relation: "active",
+      },
+    ];
+    stored.messages[me.id] = {
+      [friendId]: [
+        {
+          id: "msg-1",
+          chatId: friendId,
+          senderId: friendId,
+          senderName: "Yuki",
+          text: "the original message",
+          kind: "text",
+          sentAt: now - 1000,
+          status: "sent",
+        },
+      ],
+    };
+    localStorage.setItem("chsyp-local-v1", JSON.stringify(stored));
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await click(document.querySelector(".conversation-row") as HTMLElement);
+  };
+
+  it("quotes the parent and sends the reply with its snapshot", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+    await seedDirectMessage();
+
+    const bubble = document.querySelector(".message-bubble") as HTMLElement;
+    expect(bubble.textContent).toContain("the original message");
+
+    // Right-click opens the action sheet (long-press does the same on touch).
+    await act(async () => {
+      bubble.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(document.body.textContent).toContain("Message actions");
+    await click(findButton("Reply"));
+
+    // The composer shows what is being quoted.
+    expect(document.querySelector(".composer-reply")?.textContent).toContain("Yuki");
+    expect(document.querySelector(".composer-reply")?.textContent).toContain("the original message");
+
+    const composer = document.querySelector(".composer input") as HTMLInputElement;
+    await setInput(composer, "answering you");
+    await click(document.querySelector(".send-button") as HTMLElement);
+
+    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    const thread = stored.messages[stored.accounts[0].id]["friend-1"];
+    const reply = thread.at(-1);
+    expect(reply.text).toBe("answering you");
+    expect(reply.replyTo).toBe("msg-1");
+    expect(reply.replyPreview).toEqual({ senderName: "Yuki", text: "the original message" });
+    // The quote is rendered inline, and the composer strip is gone again.
+    expect(document.querySelector(".reply-quote")?.textContent).toContain("the original message");
+    expect(document.querySelector(".composer-reply")).toBeNull();
+  });
+
+  it("cancels a pending reply", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+    await seedDirectMessage();
+
+    const bubble = document.querySelector(".message-bubble") as HTMLElement;
+    await act(async () => {
+      bubble.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    await click(findButton("Reply"));
+    await click(document.querySelector('[aria-label="Cancel reply"]') as HTMLElement);
+    expect(document.querySelector(".composer-reply")).toBeNull();
+
+    await setInput(document.querySelector(".composer input") as HTMLInputElement, "plain");
+    await click(document.querySelector(".send-button") as HTMLElement);
+    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    const thread = stored.messages[stored.accounts[0].id]["friend-1"];
+    expect(thread.at(-1).replyTo).toBeUndefined();
+  });
+
+  it("only offers Delete for your own messages", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+    await seedDirectMessage();
+
+    const bubble = document.querySelector(".message-bubble") as HTMLElement;
+    await act(async () => {
+      bubble.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    const labels = Array.from(document.querySelectorAll(".action-list strong")).map((n) => n.textContent);
+    expect(labels).toContain("Reply");
+    expect(labels).toContain("Copy");
+    expect(labels).not.toContain("Delete");
+  });
+});
