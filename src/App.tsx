@@ -1178,11 +1178,7 @@ function Onboarding({
               <span className="custom-check">{termsChecked && <Check size={15} />}</span>
               <span>
                 <strong>{t("onboarding.terms")}</strong>
-                <small>
-                  Includes the Open Chat rules: rooms are public to anyone with the code, you appear
-                  only as “User: N”, and room Owners and their administrators can set rules, filter
-                  banned words, and remove participants.
-                </small>
+                <small>{t("onboarding.termsDetail")}</small>
               </span>
             </label>
             <div className="setup-actions two-up consent-actions">
@@ -1279,7 +1275,7 @@ function AddFriendDialog({
   useEffect(() => {
     if (mode === "share" && !inviteCode) onGenerate();
   }, [mode, inviteCode, onGenerate]);
-  const shareText = inviteCode ? `Join me on Chasy P — my connection code is ${inviteCode}. Open Chasy P, add a friend, and enter the code while I keep my window open.` : "";
+  const shareText = inviteCode ? t("add.shareText", { code: inviteCode }) : "";
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="modal-title">
       <ModalHeader title={t("identity.addFriend")} subtitle={t("add.subtitle")} onClose={onClose} />
@@ -1419,7 +1415,7 @@ function EditProfileDialog({
                 onChange={(e) => setConsentAgreed(e.target.checked)}
               />
               <span>
-                <strong>{t("identity.iconAgreement")}</strong> I agree not to use images that may offend others, depict inappropriate content, or violate the rights of others. Only users who agree may set a profile icon.
+                <strong>{t("identity.iconAgreement")}</strong> {t("identity.iconAgreementBody")}
               </span>
             </label>
             <div className="avatar-edit-actions">
@@ -1506,7 +1502,9 @@ function GroupDialog({ active, friends, onClose, onCreate }: { active: Profile; 
         })}
       </div>
       <button className="primary-button wide" disabled={!name.trim() || selected.length < 2} onClick={() => onCreate(name.trim(), selected)}>Create with {selected.length + 1} members</button>
-      <p className="dialog-footnote">{active.nickname} will be the creator. Members do not all have to be friends with each other — Chasy P relays their messages through anyone who can reach them. History keeps members × {GROUP_PER_MEMBER} messages.</p>
+      <p className="dialog-footnote">
+        {t("groups.footnote", { name: active.nickname, perMember: GROUP_PER_MEMBER })}
+      </p>
     </Modal>
   );
 }

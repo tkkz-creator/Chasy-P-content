@@ -46,6 +46,7 @@ vi.mock("framer-motion", async () => {
 });
 
 const { default: App } = await import("./App");
+const { TERMS_VERSION } = await import("./lib/terms");
 
 /**
  * Smoke tests: mount the real App and drive the first-run and Open Chat flows.
@@ -164,7 +165,7 @@ describe("Terms of Service gate", () => {
 
     const stored = JSON.parse(localStorage.getItem("chsyp-terms-v1")!);
     expect(stored.records).toHaveLength(1);
-    expect(stored.records[0].termsVersion).toBe(1);
+    expect(stored.records[0].termsVersion).toBe(TERMS_VERSION);
   });
 
   it("can be read from onboarding without leaving it", async () => {
