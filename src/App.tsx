@@ -9,6 +9,76 @@ import {
 import { AnimatePresence, motion } from "framer-motion";
 // PeerJS assigns a random id when constructed with an empty string.
 import Peer, { type DataConnection } from "peerjs";
+import { Modal, ModalHeader } from "./components/Modal";
+import { TermsDialog } from "./components/TermsDialog";
+import { SquarePanel } from "./components/SquarePanel";
+import {
+  OpenChatLobby,
+  OpenChatMembersDialog,
+  OpenChatRulesDialog,
+  OpenChatSettingsDialog,
+} from "./components/OpenChatDialogs";
+import { maskBannedWords, normalizeBannedWords } from "./lib/moderation";
+import {
+  OPEN_CHAT_MAX_ADMINS,
+  OPEN_CHAT_MAX_MEMBERS,
+  OPEN_CHAT_MAX_ROOMS_PER_USER,
+  adminCount,
+  seatLabel,
+  canAddMember,
+  canModerate,
+  canPromoteToAdmin,
+  isValidRoomCode,
+  normalizeRoomCode,
+  removeMember as removeRoomMember,
+  slowModeWaitMs,
+  type OpenChatRoom,
+} from "./lib/openchat";
+import {
+  appendOpenMessage,
+  emptyOpenChatState,
+  normalizeOpenChatState,
+  type OpenChatMessage,
+  type OpenChatState,
+} from "./lib/openchatState";
+import { mergeRemoteRoom, sanitizeRemoteRoom } from "./lib/openchatRemote";
+import {
+  rendezvousId,
+  roomToSyncPayload,
+  type OpenChatPacket,
+} from "./lib/openchatProtocol";
+import {
+  acceptTerms,
+  hasAcceptedCurrentTerms,
+  loadTerms,
+  removeTerms,
+  saveTerms,
+  TERMS_VERSION,
+  type TermsRecord,
+} from "./lib/terms";
+import { safeAvatarUrl, safeColor, safeId, safePeerId, safeString, safeTimestamp } from "./lib/sanitize";
+
+import { useLocale, useT } from "./i18n/I18nProvider";
+import { defaultNickname, isValidNickname, nextTag, sanitizeNickname } from "./lib/nickname";
+import {
+  SQUARE_POST_MAX,
+  SQUARE_REPLY_MAX,
+  SQUARE_ROOM_CODE,
+  buildInsertUrl,
+  buildReadUrl,
+  isSquareConfigured,
+  normalizeSquareUrl,
+  rowToPost,
+  senderHash,
+  squareHeaders,
+  SQUARE_SQL,
+  type SquareConfig,
+  type SquarePost,
+  type SquareRow,
+} from "./lib/square";
+import { openChatLabel } from "./lib/nickname";
+import { LOCALES, LOCALE_LABELS, type Locale } from "./i18n";
+import { tGlobal } from "./i18n";
 import {
   Activity,
   AlertTriangle,
@@ -22,6 +92,7 @@ import {
   ChevronDown,
   Clock,
   Copy,
+  Crown,
   Database,
   DoorOpen,
   Download,
@@ -36,12 +107,14 @@ import {
   LockKeyhole,
   Mail,
   MessageCircle,
+  MessageSquare,
   Monitor,
   Moon,
   Pencil,
   Plus,
   Radio,
   RefreshCw,
+  ScrollText,
   Search,
   Send,
   Settings,
@@ -132,6 +205,15 @@ type Tombstone = {
   targets: { id: string; peerId: string }[];
 };
 
+type SquareState = {
+  /** Posts cached from shared storage, newest last. */
+  posts: SquarePost[];
+  /** Square configuration per account; absent means shared storage is off. */
+  config: SquareConfig;
+  handle?: { nickname: string; tag: string };
+  lastReadAt?: number;
+};
+
 type LocalData = {
   version: 1;
   accounts: Profile[];
@@ -143,6 +225,10 @@ type LocalData = {
   groupDeletions: Record<string, GroupDeletionJob[]>;
   outbox: OutboxItem[];
   tombstones: Tombstone[];
+  /** Open Chat rooms this device has joined, keyed by local account id. */
+  openChat?: Record<string, OpenChatState>;
+  /** Public Square cache + shared-storage settings, keyed by local account id. */
+  square?: Record<string, SquareState>;
 };
 
 type Drafts = Record<string, Record<string, string>>;
@@ -207,6 +293,8 @@ const SESSION_KEY = "chsyp-active-account";
 const INVITE_PREFIX = "chsyp-invite-";
 const TRANSFER_PREFIX = "chsyp-xfer-";
 const TRANSFER_CHUNK = 14000;
+/** How many square posts are cached locally for offline reading. */
+const SQUARE_CACHE_LIMIT = 200;
 const MSG_LIMIT_SHORT = 100;
 const MSG_LIMIT_LONG = 500;
 const MONTH = 30 * 24 * 60 * 60 * 1000;
@@ -268,6 +356,7 @@ const emptyData = (): LocalData => ({
   groupDeletions: {},
   outbox: [],
   tombstones: [],
+  openChat: {},
 });
 
 function uid() {
@@ -319,25 +408,289 @@ function pruneEverything(draft: LocalData) {
   });
 }
 
+/** Coerces one stored/incoming profile. Returns null when unusable. */
+function normalizeProfile(input: unknown): Profile | null {
+  if (!input || typeof input !== "object") return null;
+  const record = input as Record<string, unknown>;
+  const id = safeId(record.id);
+  const peerId = safePeerId(record.peerId);
+  const nickname = safeString(record.nickname, 15);
+  if (!id || !peerId || !nickname) return null;
+  return {
+    id,
+    peerId,
+    nickname,
+    bio: safeString(record.bio, 200),
+    color: safeColor(record.color),
+    createdAt: safeTimestamp(record.createdAt),
+    avatarImage: safeAvatarUrl(record.avatarImage) ?? undefined,
+  };
+}
+
+function normalizeFriend(input: unknown): Friend | null {
+  const profile = normalizeProfile(input);
+  if (!profile) return null;
+  const record = input as Record<string, unknown>;
+  const relation = record.relation;
+  const safeRelation: Friend["relation"] =
+    relation === "blocked" || relation === "blockedByThem" ? relation : "active";
+  const request = record.deleteRequest;
+  let deleteRequest: Friend["deleteRequest"];
+  if (request && typeof request === "object") {
+    const item = request as Record<string, unknown>;
+    const requestId = safeId(item.id);
+    const direction = item.direction === "in" || item.direction === "out" ? item.direction : null;
+    if (requestId && direction) {
+      deleteRequest = {
+        id: requestId,
+        direction,
+        requestedAt: safeTimestamp(item.requestedAt),
+      };
+    }
+  }
+  return {
+    ...profile,
+    addedAt: safeTimestamp(record.addedAt),
+    relation: safeRelation,
+    deleteRequest,
+  };
+}
+
+function normalizeMessageRecord(input: unknown, chatId: string): ChatMessage | null {
+  if (!input || typeof input !== "object") return null;
+  const record = input as Record<string, unknown>;
+  const id = safeId(record.id);
+  const senderId = safeId(record.senderId);
+  if (!id || !senderId) return null;
+  const kind = record.kind;
+  const safeKind: MessageKind =
+    kind === "sticker" || kind === "deletion-log" ? kind : "text";
+  const pending = Array.isArray(record.pendingFor)
+    ? record.pendingFor.filter((item): item is string => typeof item === "string").slice(0, 500)
+    : undefined;
+  return {
+    id,
+    chatId: safeString(record.chatId, 80) || chatId,
+    senderId,
+    senderName: safeString(record.senderName, 40),
+    text: safeString(record.text, 2000),
+    kind: safeKind,
+    sentAt: safeTimestamp(record.sentAt),
+    status: record.status === "queued" ? "queued" : "sent",
+    pendingFor: pending,
+  };
+}
+
+function normalizeGroup(input: unknown): Group | null {
+  if (!input || typeof input !== "object") return null;
+  const record = input as Record<string, unknown>;
+  const id = safeId(record.id);
+  const creatorId = safeId(record.creatorId);
+  if (!id || !creatorId) return null;
+  const members = Array.isArray(record.members)
+    ? record.members
+        .map((member) => normalizeProfile(member))
+        .filter((member): member is Profile => !!member)
+        .slice(0, 500)
+    : [];
+  return {
+    id,
+    name: safeString(record.name, 80) || "Group",
+    creatorId,
+    members,
+    createdAt: safeTimestamp(record.createdAt),
+  };
+}
+
+function normalizeGroupDeletion(input: unknown): GroupDeletionJob | null {
+  if (!input || typeof input !== "object") return null;
+  const record = input as Record<string, unknown>;
+  const id = safeId(record.id);
+  const groupId = safeId(record.groupId);
+  const senderId = safeId(record.senderId);
+  if (!id || !groupId || !senderId) return null;
+  const entries = Array.isArray(record.entries)
+    ? record.entries
+        .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object")
+        .map((entry) => ({ id: safeId(entry.id), sentAt: safeTimestamp(entry.sentAt) }))
+        .filter((entry) => !!entry.id)
+    : [];
+  const pendingFor = Array.isArray(record.pendingFor)
+    ? record.pendingFor.filter((item): item is string => typeof item === "string")
+    : [];
+  return {
+    id,
+    groupId,
+    senderId,
+    senderName: safeString(record.senderName, 40),
+    entries,
+    pendingFor,
+    createdAt: safeTimestamp(record.createdAt),
+  };
+}
+
+/**
+ * Coerces any stored or imported blob into a valid LocalData.
+ *
+ * Every field is validated: this function is the only barrier between
+ * attacker-controlled JSON (an imported backup, a received transfer) and the
+ * React render tree, so it must never pass a value through untouched.
+ */
 function normalizeData(input: unknown): LocalData {
   const parsed = input as Partial<LocalData> | null;
   if (!parsed || !Array.isArray(parsed.accounts)) return emptyData();
+
+  const accounts = parsed.accounts
+    .map((account) => normalizeProfile(account))
+    .filter((account): account is Profile => !!account)
+    .slice(0, 5);
   const next: LocalData = {
     ...emptyData(),
-    ...parsed,
     version: 1,
-    accounts: parsed.accounts,
-    friends: parsed.friends ?? {},
-    messages: parsed.messages ?? {},
-    groups: parsed.groups ?? {},
-    receipts: parsed.receipts ?? {},
-    presence: parsed.presence ?? {},
-    groupDeletions: parsed.groupDeletions ?? {},
-    outbox: (parsed.outbox ?? []).slice(-OUTBOX_LIMIT),
-    tombstones: parsed.tombstones ?? [],
+    accounts,
+    friends: {},
+    messages: {},
+    groups: {},
+    receipts: {},
+    presence: {},
+    groupDeletions: {},
+    outbox: [],
+    tombstones: [],
+    openChat: {},
+    square: {},
   };
+
+  const recordOf = (value: unknown): Record<string, unknown> =>
+    value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+
+  Object.entries(recordOf(parsed.friends)).forEach(([ownerId, list]) => {
+    if (!safeId(ownerId) || !Array.isArray(list)) return;
+    next.friends[ownerId] = list
+      .map((friend) => normalizeFriend(friend))
+      .filter((friend): friend is Friend => !!friend);
+  });
+
+  Object.entries(recordOf(parsed.messages)).forEach(([ownerId, threads]) => {
+    if (!safeId(ownerId)) return;
+    const out: Record<string, ChatMessage[]> = {};
+    Object.entries(recordOf(threads)).forEach(([chatId, list]) => {
+      if (!safeId(chatId) || !Array.isArray(list)) return;
+      out[chatId] = list
+        .map((message) => normalizeMessageRecord(message, chatId))
+        .filter((message): message is ChatMessage => !!message);
+    });
+    next.messages[ownerId] = out;
+  });
+
+  Object.entries(recordOf(parsed.groups)).forEach(([ownerId, list]) => {
+    if (!safeId(ownerId) || !Array.isArray(list)) return;
+    next.groups[ownerId] = list
+      .map((group) => normalizeGroup(group))
+      .filter((group): group is Group => !!group);
+  });
+
+  Object.entries(recordOf(parsed.receipts)).forEach(([ownerId, entries]) => {
+    if (!safeId(ownerId)) return;
+    const out: Record<string, number> = {};
+    Object.entries(recordOf(entries)).forEach(([friendId, at]) => {
+      if (safeId(friendId)) out[friendId] = safeTimestamp(at);
+    });
+    next.receipts[ownerId] = out;
+  });
+
+  Object.entries(recordOf(parsed.presence)).forEach(([ownerId, entries]) => {
+    if (!safeId(ownerId)) return;
+    const out: Record<string, number> = {};
+    Object.entries(recordOf(entries)).forEach(([friendId, at]) => {
+      if (safeId(friendId)) out[friendId] = safeTimestamp(at);
+    });
+    next.presence[ownerId] = out;
+  });
+
+  Object.entries(recordOf(parsed.groupDeletions)).forEach(([ownerId, list]) => {
+    if (!safeId(ownerId) || !Array.isArray(list)) return;
+    next.groupDeletions[ownerId] = list
+      .map((job) => normalizeGroupDeletion(job))
+      .filter((job): job is GroupDeletionJob => !!job);
+  });
+
+  if (Array.isArray(parsed.outbox)) {
+    next.outbox = parsed.outbox
+      .filter((item): item is OutboxItem => !!item && typeof item === "object")
+      .map((item) => ({
+        id: safeId((item as OutboxItem).id),
+        ownerId: safeId((item as OutboxItem).ownerId),
+        toId: safeId((item as OutboxItem).toId),
+        toPeerId: safePeerId((item as OutboxItem).toPeerId),
+        action: (item as OutboxItem).action,
+        payload: (item as OutboxItem).payload,
+      }))
+      .filter((item) => item.id && item.ownerId && item.toId && item.toPeerId)
+      .slice(-OUTBOX_LIMIT);
+  }
+
+  if (Array.isArray(parsed.tombstones)) {
+    next.tombstones = parsed.tombstones
+      .filter((item): item is Tombstone => !!item && typeof item === "object")
+      .map((item) => ({
+        accountId: safeId(item.accountId),
+        peerId: safePeerId(item.peerId),
+        targets: Array.isArray(item.targets)
+          ? item.targets
+              .map((target) => ({ id: safeId(target?.id), peerId: safePeerId(target?.peerId) }))
+              .filter((target) => !!target.id && !!target.peerId)
+          : [],
+      }))
+      .filter((item) => item.accountId && item.peerId && item.targets.length > 0);
+  }
+
+  Object.entries(recordOf(parsed.openChat)).forEach(([ownerId, state]) => {
+    if (!safeId(ownerId)) return;
+    next.openChat![ownerId] = normalizeOpenChatState(state);
+  });
+
+  Object.entries(recordOf(parsed.square)).forEach(([ownerId, state]) => {
+    if (!safeId(ownerId)) return;
+    next.square![ownerId] = normalizeSquareState(state);
+  });
+
   pruneEverything(next);
   return next;
+}
+
+/** Coerces a cached square slice; anything unreadable simply comes back empty. */
+function normalizeSquareState(input: unknown): SquareState {
+  const record =
+    input && typeof input === "object" && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : {};
+  const rawConfig = record.config;
+  const configRecord =
+    rawConfig && typeof rawConfig === "object" ? (rawConfig as Record<string, unknown>) : {};
+  const config: SquareConfig = {
+    url: normalizeSquareUrl(typeof configRecord.url === "string" ? configRecord.url : ""),
+    anonKey: typeof configRecord.anonKey === "string" ? configRecord.anonKey.trim() : "",
+  };
+  const posts = Array.isArray(record.posts)
+    ? record.posts
+        .map((item) => rowToPost(item as SquareRow))
+        .filter((item): item is SquarePost => !!item)
+        .slice(-SQUARE_CACHE_LIMIT)
+    : [];
+  const rawHandle =
+    record.handle && typeof record.handle === "object"
+      ? (record.handle as Record<string, unknown>)
+      : null;
+  const handle =
+    rawHandle && typeof rawHandle.nickname === "string" && isValidNickname(rawHandle.nickname)
+      ? { nickname: rawHandle.nickname, tag: String(rawHandle.tag ?? "").replace(/\D/g, "").slice(0, 4) || "0000" }
+      : undefined;
+  return {
+    posts,
+    config,
+    handle,
+    lastReadAt: typeof record.lastReadAt === "number" ? safeTimestamp(record.lastReadAt) : 0,
+  };
 }
 
 function loadData(): LocalData {
@@ -465,11 +818,11 @@ function formatLastSeen(timestamp: number) {
   const diff = Date.now() - timestamp;
   const minutes = Math.floor(diff / 60000);
   if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 60) return tGlobal("time.minutesShort", { count: minutes });
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
+  if (hours < 24) return tGlobal("time.hoursShort", { count: hours });
   const days = Math.floor(hours / 24);
-  if (days < 30) return `${days}d ago`;
+  if (days < 30) return tGlobal("time.daysShort", { count: days });
   return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" }).format(timestamp);
 }
 
@@ -487,14 +840,14 @@ function processAvatarFile(file: File): Promise<{ dataUrl: string; bytes: number
   return new Promise((resolve, reject) => {
     const type = (file.type || "").toLowerCase();
     if (!["image/jpeg", "image/jpg", "image/png", "image/webp"].includes(type)) {
-      reject(new Error("Please upload a JPEG or PNG image."));
+      reject(new Error(tGlobal("validation.imageType")));
       return;
     }
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Failed to read image file."));
+    reader.onerror = () => reject(new Error(tGlobal("validation.readFailed")));
     reader.onload = () => {
       const img = new Image();
-      img.onerror = () => reject(new Error("Failed to decode image."));
+      img.onerror = () => reject(new Error(tGlobal("validation.decodeFailed")));
       img.onload = () => {
         const minDim = Math.min(img.width, img.height);
         const sx = (img.width - minDim) / 2;
@@ -502,7 +855,7 @@ function processAvatarFile(file: File): Promise<{ dataUrl: string; bytes: number
         const canvas = document.createElement("canvas");
         const ctx = canvas.getContext("2d");
         if (!ctx) {
-          reject(new Error("Canvas context is unavailable in this browser."));
+          reject(new Error(tGlobal("validation.canvas")));
           return;
         }
 
@@ -545,6 +898,7 @@ function processAvatarFile(file: File): Promise<{ dataUrl: string; bytes: number
 /* ------------------------------- primitives ------------------------------- */
 
 function MessageText({ text, linksEnabled }: { text: string; linksEnabled: boolean }) {
+  const t = useT();
   if (!linksEnabled) return <span>{text}</span>;
   const parts = linkifyText(text);
   if (parts.length === 1 && parts[0].kind === "text") return <span>{text}</span>;
@@ -559,7 +913,7 @@ function MessageText({ text, linksEnabled }: { text: string; linksEnabled: boole
             rel="noopener noreferrer nofollow"
             referrerPolicy="no-referrer"
             className="message-link"
-            title={`Opens in a new tab: ${part.href}`}
+            title={t("messages.linkTitle", { href: part.href })}
             onClick={(event) => event.stopPropagation()}
             onDoubleClick={(event) => event.stopPropagation()}
           >
@@ -584,6 +938,7 @@ function Avatar({
   size?: "sm" | "md" | "lg" | "xl";
   preventSave?: boolean;
 }) {
+
   if (customImage) {
     return (
       <div
@@ -610,69 +965,17 @@ function Avatar({
 }
 
 function BrandMark({ compact = false }: { compact?: boolean }) {
+  const t = useT();
   return (
-    <div className="brand-lockup" aria-label="Chasy P">
+    <div className="brand-lockup" aria-label={t("app.name")}>
       <span className="brand-mark"><MessageCircle size={compact ? 17 : 20} strokeWidth={2.5} /></span>
-      <span className={compact ? "brand-name compact" : "brand-name"}>Chasy P</span>
+      <span className={compact ? "brand-name compact" : "brand-name"}>{t("app.name")}</span>
     </div>
   );
 }
 
-function Modal({
-  children,
-  onClose,
-  className = "",
-  labelledBy,
-}: {
-  children: React.ReactNode;
-  onClose: () => void;
-  className?: string;
-  labelledBy?: string;
-}) {
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
-  return (
-    <motion.div
-      className="modal-backdrop"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
-    >
-      <motion.div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={labelledBy}
-        className={`modal-panel ${className}`}
-        initial={{ opacity: 0, y: 18, scale: 0.98 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 12, scale: 0.98 }}
-        transition={{ type: "spring", stiffness: 360, damping: 30 }}
-      >
-        {children}
-      </motion.div>
-    </motion.div>
-  );
-}
-
-function ModalHeader({ title, subtitle, onClose }: { title: string; subtitle?: string; onClose: () => void }) {
-  return (
-    <div className="modal-header">
-      <div>
-        <h2 id="modal-title">{title}</h2>
-        {subtitle && <p>{subtitle}</p>}
-      </div>
-      <button className="icon-button" onClick={onClose} aria-label="Close"><X size={19} /></button>
-    </div>
-  );
-}
-
+// Modal / ModalHeader live in their own module so new dialogs can share the
+// focus trap and unique title ids. Re-exported here for existing call sites.
 function ProfileFields({
   nickname,
   bio,
@@ -686,34 +989,35 @@ function ProfileFields({
   onBio: (value: string) => void;
   existingNames?: string[];
 }) {
+  const t = useT();
   const normalizedNames = existingNames.map((name) => name.toLowerCase());
   const invalidName = nickname.length > 0 && !NAME_RE.test(nickname);
   const duplicate = normalizedNames.includes(nickname.toLowerCase());
   return (
     <div className="form-stack">
-      <label className="field-label" htmlFor="nickname">Nickname</label>
+      <label className="field-label" htmlFor="nickname">{t("field.nickname")}</label>
       <div className={`field-shell ${invalidName || duplicate ? "invalid" : ""}`}>
         <input
           id="nickname"
           value={nickname}
           onChange={(event) => onNickname(event.target.value.slice(0, 15))}
-          placeholder="e.g. north_star"
+          placeholder={t("field.nicknamePlaceholder")}
           autoComplete="off"
           spellCheck={false}
         />
         <span>{nickname.length}/15</span>
       </div>
       <p className="field-hint">
-        {duplicate ? "That name is already used on this device." : "Letters, numbers, hyphen, and underscore only."}
+        {duplicate ? t("field.nicknameDuplicate") : t("field.nicknameHint")}
       </p>
 
-      <label className="field-label" htmlFor="bio">Profile</label>
+      <label className="field-label" htmlFor="bio">{t("field.profile")}</label>
       <div className="field-shell textarea-shell">
         <textarea
           id="bio"
           value={bio}
           onChange={(event) => onBio(event.target.value.slice(0, 100))}
-          placeholder="A short introduction for new friends"
+          placeholder={t("field.profilePlaceholder")}
           rows={4}
         />
         <span>{bio.length}/100</span>
@@ -724,20 +1028,39 @@ function ProfileFields({
 
 /* ------------------------------- onboarding ------------------------------- */
 
-function Onboarding({ onCreate, theme, onTheme, onTransfer }: { onCreate: (profile: Profile) => void; theme: Theme; onTheme: (theme: Theme) => void; onTransfer: () => void }) {
+function Onboarding({
+  onCreate,
+  theme,
+  onTheme,
+  onTransfer,
+  termsAccepted,
+  onAcceptTerms,
+}: {
+  onCreate: (profile: Profile) => void;
+  theme: Theme;
+  onTheme: (theme: Theme) => void;
+  onTransfer: () => void;
+  termsAccepted: boolean;
+  onAcceptTerms: () => void;
+}) {
+  const t = useT();
   const [step, setStep] = useState<"landing" | "profile" | "safety">("landing");
   const [nickname, setNickname] = useState("");
   const [bio, setBio] = useState("");
   const [age, setAge] = useState(false);
   const [risk, setRisk] = useState(false);
   const [availability, setAvailability] = useState(false);
+  const [termsChecked, setTermsChecked] = useState(false);
+  const [showTerms, setShowTerms] = useState(false);
 
   const profileValid = NAME_RE.test(nickname) && bio.length <= 100;
+  void termsAccepted;
   const restart = () => {
     setStep("landing");
     setAge(false);
     setRisk(false);
     setAvailability(false);
+    setTermsChecked(false);
   };
 
   return (
@@ -751,81 +1074,112 @@ function Onboarding({ onCreate, theme, onTheme, onTransfer }: { onCreate: (profi
         {step === "landing" && (
           <motion.section key="landing" className="landing-composition" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, y: -12 }}>
             <div className="landing-copy">
-              <p className="overline"><Radio size={14} /> Whispers between browsers</p>
-              <h1>Chasy P</h1>
-              <p className="landing-headline">A separate connection between you and your friends.</p>
-              <p className="landing-support">Logs are not aggregated or stored on a central server. Data is retained by you and exchanged directly between devices.</p>
+              <p className="overline"><Radio size={14} /> {t("onboarding.overline")}</p>
+              <h1>{t("app.name")}</h1>
+              <p className="landing-headline">{t("onboarding.headline")}</p>
+              <p className="landing-support">{t("onboarding.support")}</p>
               <div className="landing-features">
-                <div><span><LockKeyhole size={14} /></span><p><strong>No central history</strong> Messages live only on your devices</p></div>
-                <div><span><Radio size={14} /></span><p><strong>Relayed groups</strong> Members reach each other through mutual friends</p></div>
-                <div><span><Database size={14} /></span><p><strong>Your data, your backup</strong> Export everything as JSON</p></div>
+                <div><span><LockKeyhole size={14} /></span><p><strong>{t("onboarding.feature1.title")}</strong> {t("onboarding.feature1.body")}</p></div>
+                <div><span><Radio size={14} /></span><p><strong>{t("onboarding.feature2.title")}</strong> {t("onboarding.feature2.body")}</p></div>
+                <div><span><Database size={14} /></span><p><strong>{t("onboarding.feature3.title")}</strong> {t("onboarding.feature3.body")}</p></div>
               </div>
               <div className="landing-actions">
-                <button className="primary-button landing-cta" onClick={() => setStep("profile")}>Set up Chasy P <ArrowLeft className="arrow-forward" size={18} /></button>
-                <button className="secondary-button landing-cta" onClick={onTransfer}><SmartphoneNfc size={16} /> Move from another device</button>
+                <button className="primary-button landing-cta" onClick={() => setStep("profile")}>{t("onboarding.setup")} <ArrowLeft className="arrow-forward" size={18} /></button>
+                <button className="secondary-button landing-cta" onClick={onTransfer}><SmartphoneNfc size={16} /> {t("onboarding.transfer")}</button>
               </div>
             </div>
-            <div className="signal-visual" aria-label="Illustration of two peers connecting">
+            <div className="signal-visual" aria-label={t("onboarding.illustration")}>
               <motion.div className="signal-orbit orbit-one" animate={{ rotate: 360 }} transition={{ duration: 24, repeat: Infinity, ease: "linear" }} />
               <motion.div className="signal-orbit orbit-two" animate={{ rotate: -360 }} transition={{ duration: 18, repeat: Infinity, ease: "linear" }} />
               <motion.div className="peer-node node-a" animate={{ y: [0, -10, 0] }} transition={{ duration: 4, repeat: Infinity }}><span>A</span></motion.div>
               <motion.div className="peer-node node-b" animate={{ y: [0, 10, 0] }} transition={{ duration: 4, repeat: Infinity, delay: 0.5 }}><span>B</span></motion.div>
               <motion.div className="signal-line" initial={{ scaleX: 0 }} animate={{ scaleX: 1 }} transition={{ delay: 0.5, duration: 1 }} />
-              <div className="visual-caption"><LockKeyhole size={15} /> Encrypted WebRTC data channel</div>
+              <div className="visual-caption"><LockKeyhole size={15} /> {t("onboarding.encrypted")}</div>
             </div>
           </motion.section>
         )}
 
         {step === "profile" && (
           <motion.section key="profile" className="setup-stage" initial={{ opacity: 0, x: 24 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -24 }}>
-            <button className="text-button back-button" onClick={() => setStep("landing")}><ArrowLeft size={16} /> Back</button>
+            <button className="text-button back-button" onClick={() => setStep("landing")}><ArrowLeft size={16} /> {t("common.back")}</button>
             <div className="step-indicator"><span className="active" /> <span /></div>
-            <p className="overline">Your local identity</p>
-            <h1>How should friends see you?</h1>
-            <p className="setup-support">Your icon is made from the first letter of your nickname. You can also upload a custom 1:1 image icon anytime.</p>
+            <p className="overline">{t("onboarding.identityOverline")}</p>
+            <h1>{t("onboarding.identityTitle")}</h1>
+            <p className="setup-support">{t("onboarding.identitySupport")}</p>
             <div className="profile-preview">
               <Avatar profile={{ nickname: nickname || "?", color: COLORS[(nickname.charCodeAt(0) || 0) % COLORS.length] }} size="lg" />
               <div><strong>{nickname || "Your nickname"}</strong><span>{bio || "Your profile will appear here."}</span></div>
             </div>
             <ProfileFields nickname={nickname} bio={bio} onNickname={setNickname} onBio={setBio} />
             <div className="setup-actions">
-              <button className="primary-button wide" disabled={!profileValid} onClick={() => setStep("safety")}>Continue</button>
+              <button className="primary-button wide" disabled={!profileValid} onClick={() => setStep("safety")}>{t("common.continue")}</button>
             </div>
           </motion.section>
         )}
 
         {step === "safety" && (
           <motion.section key="safety" className="setup-stage" initial={{ opacity: 0, x: 24 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -24 }}>
-            <button className="text-button back-button" onClick={() => setStep("profile")}><ArrowLeft size={16} /> Back</button>
+            <button className="text-button back-button" onClick={() => setStep("profile")}><ArrowLeft size={16} /> {t("common.back")}</button>
             <div className="step-indicator"><span className="active" /> <span className="active" /></div>
-            <p className="overline warning"><Shield size={14} /> Before you enter</p>
-            <h1>Private means unmonitored.</h1>
-            <p className="setup-support">Chasy P is a direct communication tool. Please read and accept every point to continue.</p>
+            <p className="overline warning"><Shield size={14} /> {t("onboarding.beforeOverline")}</p>
+            <button className="text-button terms-link" onClick={() => setShowTerms(true)}>
+              <ScrollText size={14} /> Read the full Terms of Service
+            </button>
+            <h1>{t("onboarding.beforeTitle")}</h1>
+            <p className="setup-support">{t("onboarding.beforeSupport")}</p>
             <div className="consent-list">
               <label className={age ? "consent-row checked" : "consent-row"}>
                 <input type="checkbox" checked={age} onChange={(event) => setAge(event.target.checked)} />
                 <span className="custom-check">{age && <Check size={15} />}</span>
-                <span><strong>Are you 13 or older?</strong><small>This service is not intended for children under 13.</small></span>
+                <span><strong>{t("onboarding.age")}</strong><small>{t("onboarding.ageDetail")}</small></span>
               </label>
               <label className={risk ? "consent-row checked" : "consent-row"}>
                 <input type="checkbox" checked={risk} onChange={(event) => setRisk(event.target.checked)} />
                 <span className="custom-check">{risk && <Check size={15} />}</span>
-                <span><strong>You understand the responsibility.</strong><small>The developer cannot monitor conversation content and assumes no responsibility whatsoever.</small></span>
+                <span><strong>{t("onboarding.risk")}</strong><small>{t("onboarding.riskDetail")}</small></span>
               </label>
               <label className={availability ? "consent-row checked" : "consent-row"}>
                 <input type="checkbox" checked={availability} onChange={(event) => setAvailability(event.target.checked)} />
                 <span className="custom-check">{availability && <Check size={15} />}</span>
-                <span><strong>The service may be suspended without prior notice.</strong><small>Chasy P is provided as-is, with no guarantee of availability, and may be changed, interrupted, or discontinued at any time without prior notice.</small></span>
+                <span><strong>{t("onboarding.availability")}</strong><small>{t("onboarding.availabilityDetail")}</small></span>
               </label>
             </div>
+            <label className={termsChecked ? "consent-row checked" : "consent-row"}>
+              <input
+                type="checkbox"
+                checked={termsChecked}
+                onChange={(event) => {
+                  setTermsChecked(event.target.checked);
+                  if (event.target.checked) onAcceptTerms();
+                }}
+              />
+              <span className="custom-check">{termsChecked && <Check size={15} />}</span>
+              <span>
+                <strong>{t("onboarding.terms")}</strong>
+                <small>
+                  Includes the Open Chat rules: rooms are public to anyone with the code, you appear
+                  only as “User: N”, and room Owners and their administrators can set rules, filter
+                  banned words, and remove participants.
+                </small>
+              </span>
+            </label>
             <div className="setup-actions two-up consent-actions">
-              <button className="secondary-button" onClick={restart}>Disagree</button>
-              <button className="primary-button" disabled={!age || !risk || !availability} onClick={() => onCreate(makeProfile(nickname, bio))}>Agree and enter</button>
+              <button className="secondary-button" onClick={restart}>{t("onboarding.disagree")}</button>
+              <button
+                className="primary-button"
+                disabled={!age || !risk || !availability || !termsChecked}
+                onClick={() => onCreate(makeProfile(nickname, bio))}
+              >
+                Agree and enter
+              </button>
             </div>
           </motion.section>
         )}
       </AnimatePresence>
-      <footer className="onboarding-footer">Local-first · WebRTC · No application database · Inside iframe</footer>
+      <AnimatePresence>
+        {showTerms && <TermsDialog mode="review" onAccept={onAcceptTerms} onClose={() => setShowTerms(false)} />}
+      </AnimatePresence>
+      <footer className="onboarding-footer">{[t("label.localOnly"), t("onboarding.iframe")].join(" · ")}</footer>
     </main>
   );
 }
@@ -845,6 +1199,7 @@ function ToggleRow({
   checked: boolean;
   onChange: (value: boolean) => void;
 }) {
+
   return (
     <label className="toggle-row">
       <span className="toggle-icon">{icon}</span>
@@ -858,13 +1213,14 @@ function ToggleRow({
 }
 
 function ThemeSwitch({ theme, onTheme, compact = false }: { theme: Theme; onTheme: (theme: Theme) => void; compact?: boolean }) {
+  const t = useT();
   const options: { value: Theme; icon: React.ReactNode; label: string }[] = [
     { value: "light", icon: <Sun size={14} />, label: "Standard" },
     { value: "dark", icon: <Moon size={14} />, label: "Dark" },
     { value: "system", icon: <Monitor size={14} />, label: "Auto" },
   ];
   return (
-    <div className={compact ? "theme-switch compact" : "theme-switch"} role="group" aria-label="Colour theme">
+    <div className={compact ? "theme-switch compact" : "theme-switch"} role="group" aria-label={t("theme.groupLabel")}>
       {options.map((option) => (
         <button
           key={option.value}
@@ -895,6 +1251,7 @@ function AddFriendDialog({
   onJoin: (code: string) => void;
   onCopy: (text: string, label: string) => void;
 }) {
+  const t = useT();
   const [mode, setMode] = useState<"share" | "join">("share");
   const [code, setCode] = useState("");
   useEffect(() => {
@@ -903,46 +1260,47 @@ function AddFriendDialog({
   const shareText = inviteCode ? `Join me on Chasy P — my connection code is ${inviteCode}. Open Chasy P, add a friend, and enter the code while I keep my window open.` : "";
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="modal-title">
-      <ModalHeader title="Add a friend" subtitle="One code, then Chasy P remembers the connection." onClose={onClose} />
+      <ModalHeader title={t("identity.addFriend")} subtitle={t("add.subtitle")} onClose={onClose} />
       <div className="segmented-control">
-        <button className={mode === "share" ? "active" : ""} onClick={() => setMode("share")}>Share a code</button>
-        <button className={mode === "join" ? "active" : ""} onClick={() => setMode("join")}>Enter a code</button>
+        <button className={mode === "share" ? "active" : ""} onClick={() => setMode("share")}>{t("add.shareTab")}</button>
+        <button className={mode === "join" ? "active" : ""} onClick={() => setMode("join")}>{t("add.joinTab")}</button>
       </div>
       {mode === "share" ? (
         <div className="invite-content">
-          <p className="small-label">Temporary connection number</p>
+          <p className="small-label">{t("add.temporary")}</p>
           <div className="invite-code">
             {inviteCode || "------"}
-            <button className="icon-button" disabled={!inviteCode} onClick={() => onCopy(inviteCode, "Code copied")} aria-label="Copy code"><Copy size={18} /></button>
+            <button className="icon-button" disabled={!inviteCode} onClick={() => onCopy(inviteCode, t("toast.codeCopied"))} aria-label={t("common.copyCode")}><Copy size={18} /></button>
           </div>
-          <p className="invite-status"><span className={inviteCode ? "pulse-dot" : ""} />{inviteStatus || "Opening a temporary WebRTC rendezvous..."}</p>
+          <p className="invite-status"><span className={inviteCode ? "pulse-dot" : ""} />{inviteStatus || t("add.opening")}</p>
           {inviteCode && (
             <div className="share-actions">
-              <button className="secondary-button small" onClick={() => onCopy(shareText, "Invitation copied")}><Copy size={14} /> Copy share message</button>
+              <button className="secondary-button small" onClick={() => onCopy(shareText, t("toast.invitationCopied"))}><Copy size={14} /> {t("add.copyShare")}</button>
             </div>
           )}
         </div>
       ) : (
         <form className="invite-content" onSubmit={(event) => { event.preventDefault(); onJoin(code); }}>
-          <label className="small-label" htmlFor="invite-code">Friend's 6-character number</label>
+          <label className="small-label" htmlFor="invite-code">{t("add.codeLabel")}</label>
           <input
             id="invite-code"
             className="code-input"
             value={code}
             onChange={(event) => setCode(event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6))}
-            placeholder="A7K2Q9"
+            placeholder={t("field.codePlaceholder")}
             autoFocus
           />
-          <button className="primary-button wide" disabled={code.length !== 6}>Connect securely</button>
+          <button className="primary-button wide" disabled={code.length !== 6}>{t("add.connect")}</button>
           {inviteStatus && <p className="invite-status centered">{inviteStatus}</p>}
         </form>
       )}
-      <div className="technical-note"><Info size={16} /><p>The number is used only for WebRTC signaling. Peer discovery uses the public PeerJS broker; messages and profiles are not stored there.</p></div>
+      <div className="technical-note"><Info size={16} /><p>{t("add.technical")}</p></div>
     </Modal>
   );
 }
 
 function CreateAccountDialog({ accounts, onClose, onCreate }: { accounts: Profile[]; onClose: () => void; onCreate: (profile: Profile) => void }) {
+  const t = useT();
   const [nickname, setNickname] = useState("");
   const [bio, setBio] = useState("");
   const [accepted, setAccepted] = useState(false);
@@ -950,10 +1308,10 @@ function CreateAccountDialog({ accounts, onClose, onCreate }: { accounts: Profil
   const valid = NAME_RE.test(nickname) && unique && bio.length <= 100 && accepted;
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="modal-title">
-      <ModalHeader title="Create another identity" subtitle={`${accounts.length}/5 identities are stored on this device.`} onClose={onClose} />
+      <ModalHeader title={t("identity.createTitle")} subtitle={t("identity.count", { count: accounts.length })} onClose={onClose} />
       <ProfileFields nickname={nickname} bio={bio} onNickname={setNickname} onBio={setBio} existingNames={accounts.map((account) => account.nickname)} />
-      <label className="mini-consent"><input type="checkbox" checked={accepted} onChange={(event) => setAccepted(event.target.checked)} /> <span>I accept the same age, safety, and availability terms for this identity — including that the service may be suspended without prior notice.</span></label>
-      <button className="primary-button wide" disabled={!valid} onClick={() => onCreate(makeProfile(nickname, bio))}>Create identity</button>
+      <label className="mini-consent"><input type="checkbox" checked={accepted} onChange={(event) => setAccepted(event.target.checked)} /> <span>{t("identity.consent")}</span></label>
+      <button className="primary-button wide" disabled={!valid} onClick={() => onCreate(makeProfile(nickname, bio))}>{t("identity.create")}</button>
     </Modal>
   );
 }
@@ -969,6 +1327,7 @@ function EditProfileDialog({
   onClose: () => void;
   onSave: (nickname: string, bio: string, avatarImage: string | null) => void;
 }) {
+  const t = useT();
   const [nickname, setNickname] = useState(account.nickname);
   const [bio, setBio] = useState(account.bio);
   const [avatarImage, setAvatarImage] = useState<string | null>(account.avatarImage ?? null);
@@ -992,7 +1351,7 @@ function EditProfileDialog({
       setPendingImage(result);
       setConsentAgreed(false);
     } catch (err: unknown) {
-      setImageError(err instanceof Error ? err.message : "Failed to process image.");
+      setImageError(err instanceof Error ? err.message : t("validation.processFailed"));
     } finally {
       setProcessing(false);
       event.target.value = "";
@@ -1008,7 +1367,7 @@ function EditProfileDialog({
 
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="modal-title">
-      <ModalHeader title="Edit your profile" subtitle="Friends receive changes the next time you are both online." onClose={onClose} />
+      <ModalHeader title={t("identity.editTitle")} subtitle={t("identity.editSubtitle")} onClose={onClose} />
       
       <div className="avatar-edit-card">
         <div className="avatar-preview-row">
@@ -1018,13 +1377,13 @@ function EditProfileDialog({
             size="lg"
           />
           <div className="avatar-preview-text">
-            <strong>Profile Icon</strong>
+            <strong>{t("identity.icon")}</strong>
             <small>
               {pendingImage
-                ? `1:1 preview (${formatBytes(pendingImage.bytes)}, max 20 KB)`
+                ? t("identity.preview", { size: formatBytes(pendingImage.bytes) })
                 : avatarImage
-                  ? "Custom circular icon active (shared only while online)"
-                  : "First letter of your nickname is used as default icon"}
+                  ? t("identity.iconActive")
+                  : t("identity.iconDefault")}
             </small>
           </div>
         </div>
@@ -1038,7 +1397,7 @@ function EditProfileDialog({
                 onChange={(e) => setConsentAgreed(e.target.checked)}
               />
               <span>
-                <strong>Image Icon Agreement:</strong> I agree not to use images that may offend others, depict inappropriate content, or violate the rights of others. Only users who agree may set a profile icon.
+                <strong>{t("identity.iconAgreement")}</strong> I agree not to use images that may offend others, depict inappropriate content, or violate the rights of others. Only users who agree may set a profile icon.
               </span>
             </label>
             <div className="avatar-edit-actions">
@@ -1074,7 +1433,7 @@ function EditProfileDialog({
               disabled={processing}
               onClick={() => fileInputRef.current?.click()}
             >
-              <ImageIcon size={14} /> {avatarImage ? "Change image icon" : "Upload image icon"}
+              <ImageIcon size={14} /> {avatarImage ? t("identity.iconChange") : t("identity.iconUpload")}
             </button>
             {avatarImage && (
               <button
@@ -1103,17 +1462,18 @@ function EditProfileDialog({
 }
 
 function GroupDialog({ active, friends, onClose, onCreate }: { active: Profile; friends: Friend[]; onClose: () => void; onCreate: (name: string, ids: string[]) => void }) {
+  const t = useT();
   const [name, setName] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const eligible = friends.filter((friend) => friend.relation === "active");
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="modal-title">
-      <ModalHeader title="Start a group" subtitle="Choose people who are already your friends." onClose={onClose} />
-      <label className="field-label" htmlFor="group-name">Group name</label>
-      <div className="field-shell"><input id="group-name" value={name} onChange={(event) => setName(event.target.value.slice(0, 30))} placeholder="Weekend plans" /><span>{name.length}/30</span></div>
-      <p className="small-label member-label">Members</p>
+      <ModalHeader title={t("groups.startTitle")} subtitle={t("groups.startSubtitle")} onClose={onClose} />
+      <label className="field-label" htmlFor="group-name">{t("groups.name")}</label>
+      <div className="field-shell"><input id="group-name" value={name} onChange={(event) => setName(event.target.value.slice(0, 30))} placeholder={t("groups.namePlaceholder")} /><span>{name.length}/30</span></div>
+      <p className="small-label member-label">{t("common.members")}</p>
       <div className="member-picker">
-        {eligible.length === 0 && <p className="empty-picker">Add friends before creating a group.</p>}
+        {eligible.length === 0 && <p className="empty-picker">{t("groups.addFriendsFirst")}</p>}
         {eligible.map((friend) => {
           const checked = selected.includes(friend.id);
           return (
@@ -1138,6 +1498,7 @@ function EmojiPicker({
   onSendSticker: (emoji: string) => void;
   onClose: () => void;
 }) {
+  const t = useT();
   const [category, setCategory] = useState(0);
   const [asSticker, setAsSticker] = useState(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -1162,16 +1523,16 @@ function EmojiPicker({
       exit={{ opacity: 0, y: 8, scale: 0.97 }}
     >
       <div className="emoji-head">
-        <strong>Emoji</strong>
+        <strong>{t("emoji.title")}</strong>
         <label className="sticker-toggle">
           <input type="checkbox" checked={asSticker} onChange={(event) => setAsSticker(event.target.checked)} />
-          <span>Send as sticker</span>
+          <span>{t("emoji.sendSticker")}</span>
         </label>
-        <button type="button" className="icon-button" onClick={onClose} aria-label="Close emoji picker"><X size={16} /></button>
+        <button type="button" className="icon-button" onClick={onClose} aria-label={t("emoji.close")}><X size={16} /></button>
       </div>
       <div className="quick-stickers">
         {QUICK_STICKERS.map((sticker) => (
-          <button type="button" key={sticker} onClick={() => onSendSticker(sticker)} title="Send immediately">{sticker}</button>
+          <button type="button" key={sticker} onClick={() => onSendSticker(sticker)} title={t("emoji.sendNow")}>{sticker}</button>
         ))}
       </div>
       <div className="emoji-tabs">
@@ -1205,10 +1566,11 @@ function TransferDialog({
   onCopy: (text: string, label: string) => void;
   onEraseAfterSend: () => void;
 }) {
+  const t = useT();
   const [code, setCode] = useState("");
   const [entry, setEntry] = useState("");
   const [phase, setPhase] = useState<"idle" | "waiting" | "busy" | "done" | "error">(mode === "send" ? "waiting" : "idle");
-  const [status, setStatus] = useState(mode === "send" ? "Opening a private channel…" : "");
+  const [status, setStatus] = useState(mode === "send" ? t("transfer.opening") : "");
   const [progress, setProgress] = useState(0);
   const peerRef = useRef<Peer | null>(null);
   const snapshotRef = useRef(snapshot);
@@ -1235,7 +1597,7 @@ function TransferDialog({
       peer.on("open", () => {
         if (cancelled) return;
         setPhase("waiting");
-        setStatus("Ready. Enter this code on the new device.");
+        setStatus(t("transfer.ready"));
       });
 
       peer.on("connection", (conn) => {
@@ -1245,19 +1607,19 @@ function TransferDialog({
 
           if (wire?.t === "ack") {
             setPhase("done");
-            setStatus("Transfer complete.");
+            setStatus(t("transfer.done"));
             return;
           }
           if (wire?.t !== "hello") return;
 
           setPhase("busy");
-          setStatus("New device found — sending your data…");
+          setStatus(t("transfer.sending"));
           let text: string;
           try {
             text = JSON.stringify(snapshotRef.current());
           } catch {
             setPhase("error");
-            setStatus("Could not read local data.");
+            setStatus(t("transfer.readFailed"));
             return;
           }
           const chunks: string[] = [];
@@ -1276,7 +1638,7 @@ function TransferDialog({
           open(attempt + 1);
         } else {
           setPhase("error");
-          setStatus("Could not open the channel. Check your connection.");
+          setStatus(t("transfer.failedShort"));
         }
       });
     };
@@ -1290,7 +1652,7 @@ function TransferDialog({
     cleanup();
     setPhase("busy");
     setProgress(0);
-    setStatus("Looking for the other device…");
+    setStatus(t("transfer.looking"));
     const peer = new Peer("", { debug: 0 });
     peerRef.current = peer;
     let expected = 0;
@@ -1301,14 +1663,14 @@ function TransferDialog({
       const timeout = window.setTimeout(() => {
         if (!conn.open) {
           setPhase("error");
-          setStatus("No device is offering that code right now.");
+          setStatus(t("transfer.notFound"));
           conn.close();
         }
       }, 12000);
 
       conn.on("open", () => {
         window.clearTimeout(timeout);
-        setStatus("Connected — receiving…");
+        setStatus(t("transfer.connected"));
         conn.send({ t: "hello" } satisfies TransferWire);
       });
 
@@ -1328,7 +1690,7 @@ function TransferDialog({
         const filled = parts.filter((part) => typeof part === "string").length;
         if (!expected || filled !== expected) {
           setPhase("error");
-          setStatus("The transfer arrived incomplete. Please try again.");
+          setStatus(t("transfer.incomplete"));
           return;
         }
         try {
@@ -1337,41 +1699,41 @@ function TransferDialog({
           if (!onReceive(payload)) throw new Error("empty");
           conn.send({ t: "ack" } satisfies TransferWire);
           setPhase("done");
-          setStatus("Your data is now on this device.");
+          setStatus(t("transfer.received"));
         } catch {
           setPhase("error");
-          setStatus("That data could not be read.");
+          setStatus(t("transfer.unreadable"));
         }
       });
 
       conn.on("error", () => {
         setPhase("error");
-        setStatus("The connection failed. Check the code and try again.");
+        setStatus(t("transfer.failed"));
       });
     });
 
     peer.on("error", () => {
       setPhase("error");
-      setStatus("Could not reach the signalling service.");
+      setStatus(t("transfer.signalFailed"));
     });
   };
 
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="modal-title">
       <ModalHeader
-        title={mode === "send" ? "Move to a new device" : "Bring data from another device"}
+        title={mode === "send" ? t("settings.transfer") : t("transfer.receiveTitle")}
         subtitle={mode === "send"
-          ? "Streams every identity, friend, and message straight to your other device."
-          : "Enter the code shown on your old device."}
+          ? t("transfer.sendSubtitle")
+          : t("transfer.receiveSubtitle")}
         onClose={onClose}
       />
 
       {mode === "send" ? (
         <div className="invite-content">
-          <p className="small-label">Transfer code</p>
+          <p className="small-label">{t("transfer.code")}</p>
           <div className="invite-code">
             {code || "------"}
-            <button className="icon-button" disabled={!code} onClick={() => onCopy(code, "Code copied")} aria-label="Copy code"><Copy size={18} /></button>
+            <button className="icon-button" disabled={!code} onClick={() => onCopy(code, t("toast.codeCopied"))} aria-label={t("common.copyCode")}><Copy size={18} /></button>
           </div>
           <p className="invite-status">
             <span className={phase === "waiting" ? "pulse-dot" : ""} />{status}
@@ -1380,37 +1742,37 @@ function TransferDialog({
           {phase === "done" && (
             <div className="xfer-done">
               <CheckCircle2 size={16} />
-              <p>Everything was copied. Two devices cannot use the same identities at once — erase this one, or keep it closed from now on.</p>
-              <button className="danger-button small" onClick={onEraseAfterSend}><Eraser size={14} /> Erase this device</button>
+              <p>{t("transfer.doneBody")}</p>
+              <button className="danger-button small" onClick={onEraseAfterSend}><Eraser size={14} /> {t("delete.erase")}</button>
             </div>
           )}
         </div>
       ) : (
         <form className="invite-content" onSubmit={(event) => { event.preventDefault(); startReceive(); }}>
-          <label className="small-label" htmlFor="xfer-code">6-character code</label>
+          <label className="small-label" htmlFor="xfer-code">{t("transfer.codeLabel")}</label>
           <input
             id="xfer-code"
             className="code-input"
             value={entry}
             onChange={(event) => setEntry(event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6))}
-            placeholder="A7K2Q9"
+            placeholder={t("field.codePlaceholder")}
             autoFocus
             disabled={phase === "busy" || phase === "done"}
           />
           {phase !== "done" && (
             <button className="primary-button wide" disabled={entry.length !== 6 || phase === "busy"}>
-              {phase === "busy" ? "Receiving…" : "Receive data"}
+              {phase === "busy" ? "Receiving…" : t("transfer.receive")}
             </button>
           )}
           {phase === "busy" && progress > 0 && <div className="xfer-bar"><span style={{ width: `${progress}%` }} /></div>}
           {status && <p className={phase === "error" ? "invite-status centered danger-text" : "invite-status centered"}>{status}</p>}
-          {phase === "done" && <button type="button" className="primary-button wide" onClick={onClose}>Start using Chasy P</button>}
+          {phase === "done" && <button type="button" className="primary-button wide" onClick={onClose}>{t("transfer.start")}</button>}
         </form>
       )}
 
       <div className="technical-note">
         <Info size={16} />
-        <p>The code only exists while this window is open and is used purely to pair the two devices. Your data travels directly between them over an encrypted WebRTC channel — it is never uploaded. Keep both devices on the same page until it finishes.</p>
+        <p>{t("transfer.technical")}</p>
       </div>
     </Modal>
   );
@@ -1440,6 +1802,13 @@ function SettingsDialog({
   onImport,
   onTransfer,
   onEraseDevice,
+  onShowTerms,
+  termsAccepted,
+  locale,
+  onLocale,
+  square,
+  onSquareConfig,
+  onSquareNickname,
 }: {
   theme: Theme;
   onTheme: (theme: Theme) => void;
@@ -1464,44 +1833,174 @@ function SettingsDialog({
   onImport: () => void;
   onTransfer: () => void;
   onEraseDevice: () => void;
+  onShowTerms: () => void;
+  termsAccepted: boolean;
+  locale: Locale;
+  onLocale: (locale: Locale) => void;
+  square: SquareState | undefined;
+  onSquareConfig: (config: SquareConfig) => void;
+  onSquareNickname: (nickname: string) => void;
 }) {
+  const t = useT();
+  const [squareUrl, setSquareUrl] = useState(square?.config.url ?? "");
+  const [squareKey, setSquareKey] = useState(square?.config.anonKey ?? "");
+  const [squareNick, setSquareNick] = useState(square?.handle?.nickname ?? "");
+  const [squareNotice, setSquareNotice] = useState("");
+  const squareEnabled = isSquareConfigured({ url: squareUrl, anonKey: squareKey });
+  const squareDirty =
+    normalizeSquareUrl(squareUrl) !== (square?.config.url ?? "") ||
+    squareKey.trim() !== (square?.config.anonKey ?? "");
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="modal-title">
-      <ModalHeader title="Settings" subtitle="Appearance and local preferences live only on this device." onClose={onClose} />
-      <p className="small-label">Appearance</p>
+      <ModalHeader title={t("common.settings")} subtitle={t("settings.subtitle")} onClose={onClose} />
+      <p className="small-label">{t("settings.appearance")}</p>
       <ThemeSwitch theme={theme} onTheme={onTheme} />
-      <p className="settings-hint">“Auto” follows your operating system setting.</p>
+      <p className="settings-hint">{t("settings.appearanceHint")}</p>
 
-      <p className="small-label section-gap">Messages & Icons</p>
+      <p className="small-label section-gap">{t("settings.messagesIcons")}</p>
       <div className="form-stack">
         <ToggleRow
           icon={<ImageIcon size={17} />}
-          title="Show friends' profile icons"
-          description="Display circular icon images shared by online friends. Turn off to always view standard text icons."
+          title={t("settings.showIcons")}
+          description={t("settings.showIconsDetail")}
           checked={showFriendIcons}
           onChange={onShowFriendIcons}
         />
         <ToggleRow
           icon={<LinkIcon size={17} />}
-          title="Clickable links"
-          description="Turn website links inside messages into tap-to-open links. Turn off to view links as plain text."
+          title={t("settings.links")}
+          description={t("settings.linksDetail")}
           checked={linksEnabled}
           onChange={onLinksEnabled}
         />
         <ToggleRow
           icon={<Pencil size={17} />}
-          title={`Longer messages (${MSG_LIMIT_LONG})`}
-          description={`Messages are capped at ${MSG_LIMIT_SHORT} characters by default. Turn on to allow up to ${MSG_LIMIT_LONG} characters.`}
+          title={t("settings.longMessages", { count: MSG_LIMIT_LONG })}
+          description={t("settings.longMessagesDetail", { short: MSG_LIMIT_SHORT, long: MSG_LIMIT_LONG })}
           checked={longMessages}
           onChange={onLongMessages}
         />
       </div>
 
-      <p className="small-label section-gap">Connection</p>
+      <p className="small-label section-gap">{t("settings.language")}</p>
+      <div className="form-stack">
+        <label className="field">
+          <span>{t("common.language")}</span>
+          <select
+            className="text-input"
+            value={locale}
+            onChange={(event) => onLocale(event.target.value as Locale)}
+          >
+            {LOCALES.map((code) => (
+              <option key={code} value={code}>{LOCALE_LABELS[code]}</option>
+            ))}
+          </select>
+          <small className="field-hint">{t("settings.languageHint")}</small>
+        </label>
+      </div>
+
+      <p className="small-label section-gap">{t("settings.sharedStorage")}</p>
+      <p className="settings-hint">{t("settings.sharedStorageDetail")}</p>
+      <div className="form-stack">
+        <label className="field">
+          <span>{t("square.projectUrl")}</span>
+          <input
+            className="text-input"
+            value={squareUrl}
+            placeholder="https://your-project.supabase.co"
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(event) => {
+              setSquareUrl(event.target.value);
+              setSquareNotice("");
+            }}
+          />
+        </label>
+        <label className="field">
+          <span>{t("square.anonKey")}</span>
+          <input
+            className="text-input"
+            value={squareKey}
+            type="password"
+            placeholder="eyJhbGciOi…"
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(event) => {
+              setSquareKey(event.target.value);
+              setSquareNotice("");
+            }}
+          />
+          <small className="field-hint">{t("square.anonKeyHint")}</small>
+        </label>
+        {squareUrl.trim() && !isSquareConfigured({ url: squareUrl, anonKey: "x" }) && (
+          <p className="field-hint danger-text">{t("square.urlInvalid")}</p>
+        )}
+        <div className="square-settings-actions">
+          <button
+            className="primary-button small"
+            disabled={!squareDirty}
+            onClick={() => {
+              const url = normalizeSquareUrl(squareUrl);
+              if (!url) {
+                setSquareNotice(t("square.urlInvalid"));
+                return;
+              }
+              onSquareConfig({ url, anonKey: squareKey.trim() });
+              setSquareUrl(url);
+              setSquareNotice(t("settings.sharedStorageSaved"));
+            }}
+          >
+            {t("common.save")}
+          </button>
+          {squareEnabled && (
+            <button
+              className="secondary-button small"
+              onClick={() => {
+                onSquareConfig({ url: "", anonKey: "" });
+                setSquareUrl("");
+                setSquareKey("");
+                setSquareNotice(t("settings.sharedStorageOff"));
+              }}
+            >
+              {t("settings.sharedStorageDisable")}
+            </button>
+          )}
+        </div>
+        {squareNotice && <p className="field-hint">{squareNotice}</p>}
+        <p className="settings-hint">
+          {t("settings.sharedStorageNickname")}
+        </p>
+        <div className="square-nickname-row">
+          <input
+            className="text-input"
+            value={squareNick}
+            maxLength={12}
+            placeholder={square?.handle ? `${square.handle.nickname}#${square.handle.tag}` : "user1"}
+            onChange={(event) => setSquareNick(event.target.value)}
+          />
+          <button
+            className="secondary-button small"
+            disabled={!isValidNickname(sanitizeNickname(squareNick))}
+            onClick={() => {
+              onSquareNickname(sanitizeNickname(squareNick));
+              setSquareNotice(t("oc.nicknameSaved"));
+            }}
+          >
+            {t("common.save")}
+          </button>
+        </div>
+        <details className="technical-note square-sql">
+          <summary>{t("square.setupTitle")}</summary>
+          <p>{t("square.setupBody")}</p>
+          <pre>{SQUARE_SQL}</pre>
+        </details>
+      </div>
+
+      <p className="small-label section-gap">{t("settings.connection")}</p>
       <div className="diagnostics">
-        <div><span className="dot" data-state={networkState} /><strong>{networkState === "online" ? "Signalling online" : networkState}</strong><small>PeerJS broker</small></div>
-        <div><Activity size={15} /><strong>{connectedCount} / {friendCount}</strong><small>Friends connected now</small></div>
-        <div><Mail size={15} /><strong>{pendingOutbox + pendingGroupNotices}</strong><small>Queued notices waiting</small></div>
+        <div><span className="dot" data-state={networkState} /><strong>{networkState === "online" ? t("network.signallingOnline") : networkState}</strong><small>{t("network.broker")}</small></div>
+        <div><Activity size={15} /><strong>{connectedCount} / {friendCount}</strong><small>{t("network.friendsConnected")}</small></div>
+        <div><Mail size={15} /><strong>{pendingOutbox + pendingGroupNotices}</strong><small>{t("network.queuedNotices")}</small></div>
       </div>
 
       {pendingNotices > 0 ? (
@@ -1512,30 +2011,43 @@ function SettingsDialog({
               <strong>{pendingNotices} former friend{pendingNotices === 1 ? "" : "s"} still to notify</strong>
               <small>
                 {noticeState === "online"
-                  ? "Checking every 20 seconds while this tab is open."
+                  ? t("settings.noticeChecking")
                   : noticeState === "retrying"
-                    ? "Reconnecting to the broker…"
-                    : "The worker starts as soon as the broker is reachable."}
-                {deliveredNotices > 0 ? ` ${deliveredNotices} delivered this session.` : ""}
+                    ? t("settings.noticeRetrying")
+                    : t("settings.noticeIdle")}
+                {deliveredNotices > 0 ? ` ${t("settings.deliveredSession", { count: deliveredNotices })}` : ""}
               </small>
             </div>
           </div>
-          <p className="settings-hint">Each identity you deleted leaves a note here. Whenever you open Chasy P, it looks for those people and tells them the account is gone — they drop it from their list, and the note is cleared once they confirm.</p>
-          <button className="secondary-button wide" onClick={onNotifyNow}><RefreshCw size={15} /> Notify now</button>
+          <p className="settings-hint">{t("settings.noticeExplain")}</p>
+          <button className="secondary-button wide" onClick={onNotifyNow}><RefreshCw size={15} /> {t("settings.notifyNow")}</button>
         </div>
       ) : (
         <div className="notice-panel clear">
           <CheckCircle2 size={16} />
-          <div><strong>No pending deletion notices</strong><small>Every former contact has been told, or none were waiting.</small></div>
+          <div><strong>{t("settings.noNotices")}</strong><small>{t("settings.noNoticesDetail")}</small></div>
         </div>
       )}
 
       <p className="small-label section-gap">Local data · {formatBytes(storageBytes)} used</p>
       <div className="action-list">
-        <button onClick={onTransfer}><SmartphoneNfc size={18} /><span><strong>Move to a new device</strong><small>Send everything over a private 6-character code.</small></span></button>
-        <button onClick={onExport}><Download size={18} /><span><strong>Export backup</strong><small>Download everything as a JSON file.</small></span></button>
-        <button onClick={onImport}><FileUp size={18} /><span><strong>Import backup</strong><small>Replace local data with a saved file.</small></span></button>
-        <button className="danger-text" onClick={onEraseDevice}><Eraser size={18} /><span><strong>Erase this device</strong><small>Removes every identity, friend, and message stored here.</small></span></button>
+        <button onClick={onTransfer}><SmartphoneNfc size={18} /><span><strong>{t("settings.transfer")}</strong><small>{t("settings.transferHint")}</small></span></button>
+        <button onClick={onExport}><Download size={18} /><span><strong>{t("settings.export")}</strong><small>{t("settings.exportHint")}</small></span></button>
+        <button onClick={onImport}><FileUp size={18} /><span><strong>{t("settings.import")}</strong><small>{t("settings.importHint")}</small></span></button>
+        <button className="danger-text" onClick={onEraseDevice}><Eraser size={18} /><span><strong>{t("delete.erase")}</strong><small>{t("settings.eraseHint")}</small></span></button>
+      </div>
+
+      <p className="small-label section-gap">{t("settings.legal")}</p>
+      <div className="action-list compact-actions">
+        <button onClick={onShowTerms}>
+          <ScrollText size={18} />
+          <span>
+            <strong>{t("terms.title")}</strong>
+            <small>
+              Version {TERMS_VERSION} · {termsAccepted ? t("settings.termsAccepted") : t("settings.termsNotAccepted")}
+            </small>
+          </span>
+        </button>
       </div>
 
       <div className="technical-note"><Info size={16} /><p>Retention: direct chats keep {DIRECT_LIMIT} entries, groups keep members × {GROUP_PER_MEMBER}. Anything older than 30 days is removed automatically. Deletion logs count toward these limits. A friend is only removed unilaterally if a deletion request was submitted and they remained offline for 1 month without connecting.</p></div>
@@ -1554,15 +2066,16 @@ function TimedOutDeletionsDialog({
   onClose: () => void;
   onFinalize: (friend: Friend) => void;
 }) {
+  const t = useT();
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="modal-title">
       <ModalHeader
-        title="Timed-out removal requests"
-        subtitle="You previously requested to delete these friends, and they have not come online even once for over 1 month (30 days). You can now finalize removal without waiting for them."
+        title={t("delete.timedOutTitle")}
+        subtitle={t("delete.timedOutSubtitle")}
         onClose={onClose}
       />
       {timedOutFriends.length === 0 ? (
-        <p className="modal-copy">No pending removal requests have timed out.</p>
+        <p className="modal-copy">{t("delete.timedOutEmpty")}</p>
       ) : (
         <div className="stale-list">
           {timedOutFriends.map((friend) => (
@@ -1572,12 +2085,12 @@ function TimedOutDeletionsDialog({
                 <strong>{friend.nickname}</strong>
                 <small><Clock size={11} /> Request sent {formatLastSeen(friend.deleteRequest?.requestedAt || 0)} · last reached {formatLastSeen(seenAt(friend.id, friend.addedAt))}</small>
               </span>
-              <button className="danger-button small" onClick={() => onFinalize(friend)}><Trash2 size={14} /> Finalize delete</button>
+              <button className="danger-button small" onClick={() => onFinalize(friend)}><Trash2 size={14} /> {t("delete.finalize")}</button>
             </div>
           ))}
         </div>
       )}
-      <div className="technical-note"><Info size={16} /><p>Friends who have not had a removal request submitted will stay on your list indefinitely. If a finalized friend logs on later, Chasy P notifies their device so the connection is cleared on their side as well.</p></div>
+      <div className="technical-note"><Info size={16} /><p>{t("delete.timedOutNote")}</p></div>
     </Modal>
   );
 }
@@ -1611,6 +2124,7 @@ function GroupInfoDialog({
   onSelectMessages: () => void;
   onExport: () => void;
 }) {
+  const t = useT();
   const [adding, setAdding] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const isCreator = group.creatorId === active.id;
@@ -1618,7 +2132,7 @@ function GroupInfoDialog({
   const directLinks = group.members.filter((member) => member.id !== active.id && friends.some((friend) => friend.id === member.id && friend.relation === "active"));
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="modal-title">
-      <ModalHeader title={group.name} subtitle={`${group.members.length} members · keeps ${group.members.length * GROUP_PER_MEMBER} messages`} onClose={onClose} />
+      <ModalHeader title={group.name} subtitle={t("groups.headerCountDynamic", { count: group.members.length, keeps: group.members.length * GROUP_PER_MEMBER })} onClose={onClose} />
       {!adding ? (
         <>
           <div className="group-member-list">
@@ -1634,9 +2148,9 @@ function GroupInfoDialog({
                   <Avatar profile={member} customImage={memberAvatar} size="sm" preventSave={member.id !== active.id} />
                   <span>
                     <strong>{member.nickname}</strong>
-                    <small>{member.id === group.creatorId ? "Creator" : member.id === active.id ? "You" : direct ? (member.bio || "Direct link") : "Reached through other members"}</small>
+                    <small>{member.id === group.creatorId ? "Creator" : member.id === active.id ? "You" : direct ? (member.bio || t("groups.directLink")) : t("groups.reachedThroughMembers")}</small>
                   </span>
-                  {!direct && member.id !== active.id && <span className="relay-chip" title="Not your friend — messages travel through another member">relayed</span>}
+                  {!direct && member.id !== active.id && <span className="relay-chip" title={t("groups.relayChip")}>{t("groups.relayed")}</span>}
                 </div>
               );
             })}
@@ -1645,17 +2159,17 @@ function GroupInfoDialog({
             <p className="relay-note"><Radio size={12} /> {group.members.length - 1 - directLinks.length} member{group.members.length - 1 - directLinks.length === 1 ? "" : "s"} are not your friend. Chasy P relays their messages through members you can reach — keep this tab open to help forward theirs.</p>
           )}
           <div className="action-list compact-actions">
-            {isCreator && <button disabled={eligible.length === 0} onClick={() => setAdding(true)}><UserPlus size={18} /><span><strong>Add members</strong><small>Only the creator can do this.</small></span></button>}
-            <button disabled={!hasMessages} onClick={onSelectMessages}><ListChecks size={18} /><span><strong>Select messages</strong><small>Delete chosen entries from this device.</small></span></button>
-            <button disabled={!hasMessages} onClick={onExport}><Download size={18} /><span><strong>Export conversation</strong><small>Save this chat as a text file.</small></span></button>
-            <button disabled={!hasMessages} onClick={onClearHistory}><Eraser size={18} /><span><strong>Delete my history</strong><small>Your sent messages become deletion logs for members.</small></span></button>
-            <button onClick={onLeave}><DoorOpen size={18} /><span><strong>Leave group</strong><small>{isCreator ? "Creator access transfers to another member." : "You can leave at any time."}</small></span></button>
-            {isCreator && <button className="danger-text" onClick={onDelete}><Trash2 size={18} /><span><strong>Delete group</strong><small>Removes the group for everyone.</small></span></button>}
+            {isCreator && <button disabled={eligible.length === 0} onClick={() => setAdding(true)}><UserPlus size={18} /><span><strong>{t("groups.addMembers")}</strong><small>{t("groups.addMembersHint")}</small></span></button>}
+            <button disabled={!hasMessages} onClick={onSelectMessages}><ListChecks size={18} /><span><strong>{t("groups.selectMessages")}</strong><small>{t("groups.deleteChosen")}</small></span></button>
+            <button disabled={!hasMessages} onClick={onExport}><Download size={18} /><span><strong>{t("groups.export")}</strong><small>{t("groups.exportHint")}</small></span></button>
+            <button disabled={!hasMessages} onClick={onClearHistory}><Eraser size={18} /><span><strong>{t("groups.clearHistory")}</strong><small>{t("groups.clearHistoryHint")}</small></span></button>
+            <button onClick={onLeave}><DoorOpen size={18} /><span><strong>{t("groups.leave")}</strong><small>{isCreator ? t("groups.leaveCreatorHint") : t("groups.leaveHint")}</small></span></button>
+            {isCreator && <button className="danger-text" onClick={onDelete}><Trash2 size={18} /><span><strong>{t("groups.deleteGroup")}</strong><small>{t("groups.deleteGroupHint")}</small></span></button>}
           </div>
         </>
       ) : (
         <>
-          <button className="text-button back-button inline-back" onClick={() => setAdding(false)}><ArrowLeft size={16} /> Members</button>
+          <button className="text-button back-button inline-back" onClick={() => setAdding(false)}><ArrowLeft size={16} /> {t("common.members")}</button>
           <div className="member-picker tall-picker">
             {eligible.map((friend) => {
               const checked = selected.includes(friend.id);
@@ -1672,6 +2186,8 @@ function GroupInfoDialog({
 /* ----------------------------------- app ---------------------------------- */
 
 function App() {
+  const t = useT();
+  const { locale, setLocale } = useLocale();
   const [data, setData] = useState<LocalData>(loadData);
   const [drafts, setDrafts] = useState<Drafts>(loadDrafts);
   const [readState, setReadState] = useState<ReadState>(loadRead);
@@ -1685,8 +2201,12 @@ function App() {
   const [activeId, setActiveId] = useState(() => safeSessionGet(SESSION_KEY) || firstAccountId);
   const [selected, setSelected] = useState<string>("");
   const [mobileChat, setMobileChat] = useState(false);
-  const [section, setSection] = useState<"friends" | "groups">("friends");
+  const [section, setSection] = useState<"friends" | "groups" | "open" | "square">("friends");
   const [search, setSearch] = useState("");
+  // Square hooks live here, above every early return, so the hook order is the
+  // same on the onboarding screen (which returns before the shell renders).
+  const [squareBusy, setSquareBusy] = useState(false);
+  const [squareError, setSquareError] = useState("");
   const [modal, setModal] = useState<
     | "add" | "account" | "edit-profile" | "delete-account" | "group" | "group-info"
     | "friend-actions" | "about" | "import" | "settings" | "erase-device"
@@ -1714,6 +2234,22 @@ function App() {
   const [notifyTick, setNotifyTick] = useState(0);
   const [noticeState, setNoticeState] = useState<"idle" | "online" | "retrying">("idle");
   const [deliveredNotices, setDeliveredNotices] = useState(0);
+
+  /* --------------------------- terms and open chat ------------------------ */
+  const [terms, setTerms] = useState<TermsRecord>(loadTerms);
+  const [termsReview, setTermsReview] = useState(false);
+  // First-run acceptance is gated before an identity (and therefore a record) exists.
+  const [onboardingTermsAccepted, setOnboardingTermsAccepted] = useState(false);
+  const [ocLobbyOpen, setOcLobbyOpen] = useState(false);
+  const [ocActiveRoomId, setOcActiveRoomId] = useState("");
+  const [ocSettingsOpen, setOcSettingsOpen] = useState(false);
+  const [ocMembersOpen, setOcMembersOpen] = useState(false);
+  const [ocRulesOpen, setOcRulesOpen] = useState(false);
+  const [ocComposerText, setOcComposerText] = useState("");
+  const [ocHint, setOcHint] = useState("");
+  const [ocBusy, setOcBusy] = useState("");
+  const ocPeersRef = useRef<Map<string, Peer>>(new Map());
+  const ocFeedRef = useRef<HTMLDivElement | null>(null);
 
   const dataRef = useRef(data);
   const draftsRef = useRef(drafts);
@@ -1959,7 +2495,7 @@ function App() {
   /* ------------------- title with notification dot ------------------------ */
 
   useEffect(() => {
-    const title = totalUnread > 0 ? "●Chasy P" : "Chasy P";
+    const title = totalUnread > 0 ? t("static.brandCompact") : t("app.name");
     document.title = title;
     try {
       if (window.parent && window.parent !== window) window.parent.document.title = title;
@@ -2124,6 +2660,886 @@ function App() {
     });
     return true;
   }, [mutate]);
+
+  /* --------------------------------- terms -------------------------------- */
+
+  const termsSatisfied = hasAcceptedCurrentTerms(terms.records, activeId);
+  const termsNeedsUpdate = !termsSatisfied && terms.records.some((record) => record.accountId === activeId);
+
+  const handleAcceptTerms = () => {
+    if (!activeId) return;
+    const next = acceptTerms(terms.records, activeId);
+    setTerms(next);
+    saveTerms(next);
+    setTermsReview(false);
+    setToast(t("terms.acceptedToast"));
+  };
+
+  /* ------------------------------- open chat ------------------------------ */
+
+  const activeOpenChat = useMemo<OpenChatState>(
+    () => (active ? data.openChat?.[active.id] ?? emptyOpenChatState() : emptyOpenChatState()),
+    [active, data.openChat]
+  );
+  const ocRoom = ocActiveRoomId ? activeOpenChat.rooms[ocActiveRoomId] : undefined;
+  const ocMembership = ocActiveRoomId ? activeOpenChat.membership[ocActiveRoomId] : undefined;
+  const ocMyMember = ocRoom && ocMembership
+    ? ocRoom.members.find((member) => member.id === ocMembership.memberId)
+    : undefined;
+  const ocMessages = ocActiveRoomId ? activeOpenChat.messages[ocActiveRoomId] ?? [] : [];
+  const ocMySeatId = ocMembership?.memberId ?? "";
+  const ocIsOwner = ocMyMember?.role === "owner";
+  const ocJoinedRooms = useMemo(() => Object.values(activeOpenChat.rooms), [activeOpenChat.rooms]);
+  const ocCanModerate = !!ocRoom && !!ocMySeatId && canModerate(ocRoom, ocMySeatId);
+  /** This seat's display handle, e.g. `user1#4821`; plain `user1` until renamed. */
+  const myHandleLabel = seatLabel(ocMyMember ?? ocMembership, ocMembership?.userNumber ?? 1);
+
+  /** Writes only this account's Open Chat slice, leaving other identities alone. */
+  const ocMutate = useCallback(
+    (recipe: (state: OpenChatState) => void) => {
+      const ownerId = activeIdRef.current;
+      if (!ownerId) return;
+      mutate((draft) => {
+        if (!draft.openChat) draft.openChat = {};
+        if (!draft.openChat[ownerId]) draft.openChat[ownerId] = emptyOpenChatState();
+        recipe(draft.openChat[ownerId]);
+      });
+    },
+    [mutate]
+  );
+
+  const ocAppendMessage = useCallback(
+    (roomId: string, message: OpenChatMessage) => {
+      ocMutate((state) => {
+        state.messages[roomId] = appendOpenMessage(state.messages[roomId], message);
+      });
+    },
+    [ocMutate]
+  );
+
+  /**
+   * Looks up an open connection to a peer.
+   *
+   * PeerJS 1.5 stores connections in a private Map (`peer._connections`), while
+   * older releases exposed a plain `connections` object, and the public typings
+   * only declare the getter-less form. Support both layouts and never throw.
+   */
+  const ocConnectionTo = useCallback((targetPeerId: string): DataConnection | undefined => {
+    const peer = ocPeersRef.current.get(targetPeerId);
+    if (!peer) return undefined;
+    const loose = peer as unknown as {
+      _connections?: unknown;
+      connections?: unknown;
+    };
+    const store = loose._connections ?? loose.connections;
+    let list: DataConnection[] | undefined;
+    if (store instanceof Map) {
+      list = (store as Map<string, DataConnection[]>).get(targetPeerId);
+    } else if (store && typeof store === "object") {
+      list = (store as Record<string, DataConnection[] | undefined>)[targetPeerId];
+    }
+    return list?.find((conn) => conn.open);
+  }, []);
+
+  const ocRoomSnapshot = useCallback((roomId: string) => {
+    const ownerId = activeIdRef.current;
+    return ownerId ? dataRef.current.openChat?.[ownerId]?.rooms[roomId] : undefined;
+  }, []);
+
+  /**
+   * Owner/first-hop delivery: reaches every member directly, because each
+   * member holds a connection to the room host.
+   */
+  const ocBroadcast = useCallback(
+    (roomId: string, packet: OpenChatPacket, exceptPeerId?: string) => {
+      const room = ocRoomSnapshot(roomId);
+      if (!room) return;
+      room.members.forEach((member) => {
+        if (member.peerId === exceptPeerId) return;
+        const conn = ocConnectionTo(member.peerId);
+        if (conn) conn.send({ packet, from: activeIdRef.current });
+      });
+    },
+    [ocRoomSnapshot]
+  );
+
+  /**
+   * Star topology: members are only connected to the host, so anything a member
+   * sends is addressed to a peer id and the host forwards it here.
+   */
+  const ocRoute = useCallback((_roomId: string, targetPeerId: string, packet: OpenChatPacket) => {
+    const ownerId = activeIdRef.current;
+    const conn = ocConnectionTo(targetPeerId);
+    if (conn) {
+      conn.send({ packet, from: ownerId });
+      return true;
+    }
+    return false;
+  }, [ocConnectionTo]);
+
+  /**
+   * Sends a packet by seat: direct when we are the host, otherwise relayed to
+   * the host once with a target so the host can forward it.
+   */
+  const ocSendToSeat = useCallback(
+    (roomId: string, targetPeerId: string, packet: OpenChatPacket) => {
+      const ownerId = activeIdRef.current;
+      const room = ocRoomSnapshot(roomId);
+      if (!room) return;
+      const mine = ownerId ? dataRef.current.openChat?.[ownerId]?.membership[roomId] : undefined;
+      const mySeat = mine ? room.members.find((member) => member.id === mine.memberId) : undefined;
+      if (mySeat?.role === "owner") {
+        ocRoute(roomId, targetPeerId, packet);
+        return;
+      }
+      const hostSeat = room.members.find((member) => member.role === "owner");
+      if (!hostSeat || hostSeat.peerId === targetPeerId) return;
+      const hostConn = ocConnectionTo(hostSeat.peerId);
+      if (hostConn?.open) hostConn.send({ packet: { ...packet, relayTo: targetPeerId }, from: ownerId });
+    },
+    [ocConnectionTo, ocRoomSnapshot, ocRoute]
+  );
+
+  const ocSystemNotice = useCallback(
+    (roomId: string, text: string) => {
+      ocAppendMessage(roomId, {
+        id: uid(),
+        roomId,
+        seatId: "",
+        userNumber: 0,
+        text,
+        kind: "system",
+        sentAt: Date.now(),
+      });
+    },
+    [ocAppendMessage]
+  );
+
+  const ocSyncRoom = useCallback(
+    (roomId: string) => {
+      const room = ocRoomSnapshot(roomId);
+      if (!room) return;
+      ocBroadcast(roomId, roomToSyncPayload(room));
+    },
+    [ocBroadcast, ocRoomSnapshot]
+  );
+
+  /** Builds a welcome packet for a seat that already exists in the room. */
+  const ocWelcomeFor = (
+    room: OpenChatRoom,
+    seat: { id: string; userNumber: number },
+    requestId: string
+  ): OpenChatPacket => ({
+    type: "oc-welcome",
+    roomCode: room.id,
+    requestId,
+    roomName: room.name,
+    topic: room.topic,
+    rules: room.rules,
+    bannedWords: room.bannedWords,
+    members: room.members,
+    seatId: seat.id,
+    userNumber: seat.userNumber,
+  });
+
+  /**
+   * Handles a join request. Only the room's host acts on it; the packet is
+   * ignored by everybody else, so a member cannot seat anyone.
+   */
+  const ocHandleIntro = useCallback(
+    (packet: Extract<OpenChatPacket, { type: "oc-intro" }>) => {
+      const ownerId = activeIdRef.current;
+      const state = ownerId ? dataRef.current.openChat?.[ownerId] : undefined;
+      const room = state?.rooms[packet.roomCode];
+      if (!room || !ownerId) return;
+      const mySeat = state?.membership[packet.roomCode];
+      const me = room.members.find((member) => member.id === mySeat?.memberId);
+      if (!me || me.role !== "owner") return;
+
+      if ((state?.bans[packet.roomCode] ?? []).includes(packet.peerId)) {
+        ocRoute(room.id, packet.peerId, { type: "oc-remove", roomCode: room.id, seatId: "" });
+        return;
+      }
+
+      const existing = room.members.find((member) => member.peerId === packet.peerId);
+      if (existing) {
+        ocRoute(room.id, packet.peerId, ocWelcomeFor(room, existing, packet.requestId));
+        return;
+      }
+
+      if (!canAddMember(room)) {
+        ocRoute(room.id, packet.peerId, { type: "oc-remove", roomCode: room.id, seatId: "" });
+        setOcHint(t("oc.roomFull", { count: OPEN_CHAT_MAX_MEMBERS }));
+        return;
+      }
+
+      const usedNumbers = new Set(room.members.map((member) => member.userNumber));
+      let userNumber = 1;
+      while (usedNumbers.has(userNumber)) userNumber += 1;
+      const nickname =
+        typeof packet.nickname === "string" && isValidNickname(packet.nickname)
+          ? packet.nickname
+          : defaultNickname(userNumber);
+      const tag = nextTag(
+        nickname,
+        room.members
+          .filter((item): item is typeof item & { nickname: string; tag: number } =>
+            typeof item.nickname === "string" && typeof item.tag === "number"
+          )
+          .map((item) => ({ nickname: item.nickname, tag: item.tag }))
+      );
+      const member = {
+        id: uid(),
+        peerId: packet.peerId,
+        role: "member" as const,
+        userNumber,
+        nickname,
+        tag,
+        joinedAt: Date.now(),
+      };
+      const nextRoom: OpenChatRoom = { ...room, members: [...room.members, member] };
+
+      ocMutate((current) => {
+        current.rooms[room.id] = nextRoom;
+        current.messages[room.id] = appendOpenMessage(current.messages[room.id], {
+          id: uid(),
+          roomId: room.id,
+          seatId: "",
+          userNumber: 0,
+          text: t("oc.joined", { name: seatLabel(member) }),
+          kind: "system",
+          sentAt: Date.now(),
+        });
+      });
+
+      ocRoute(room.id, packet.peerId, ocWelcomeFor(nextRoom, member, packet.requestId));
+      ocBroadcast(room.id, roomToSyncPayload(nextRoom), packet.peerId);
+    },
+    [ocBroadcast, ocMutate, ocRoute]
+  );
+
+  /** Accepts a room message, masking banned words with the room's own list. */
+  const ocHandleMessage = useCallback(
+    (roomId: string, message: OpenChatMessage) => {
+      const ownerId = activeIdRef.current;
+      const state = ownerId ? dataRef.current.openChat?.[ownerId] : undefined;
+      const room = state?.rooms[roomId];
+      if (!room) return;
+      const seatedAuthor = room.members.some((member) => member.id === message.seatId);
+      const isMine = state?.membership[roomId]?.memberId === message.seatId;
+      if (!seatedAuthor && !isMine) return;
+      const authorPeerId = room.members.find((member) => member.id === message.seatId)?.peerId ?? "";
+      if (authorPeerId && (state?.bans[roomId] ?? []).includes(authorPeerId)) return;
+      const text = message.kind === "system" ? message.text : maskBannedWords(message.text, room.bannedWords);
+      ocAppendMessage(roomId, { ...message, text, roomId });
+    },
+    [ocAppendMessage]
+  );
+
+  /** Applies an owner-issued room snapshot (membership, roles, rules, words). */
+  const ocApplySync = useCallback(
+    (payload: Extract<OpenChatPacket, { type: "oc-sync" }>, roomId: string) => {
+      const ownerId = activeIdRef.current;
+      const state = ownerId ? dataRef.current.openChat?.[ownerId] : undefined;
+      if (!state) return;
+      const local = state.rooms[roomId];
+      const seatId = state.membership[roomId]?.memberId ?? null;
+      const remote = sanitizeRemoteRoom(
+        {
+          id: roomId,
+          name: payload.roomName,
+          topic: payload.topic,
+          rules: payload.rules,
+          bannedWords: payload.bannedWords,
+          code: local?.code ?? roomId,
+          createdAt: local?.createdAt ?? Date.now(),
+          ownerId: "",
+          members: payload.members,
+        },
+        roomId
+      );
+      if (!remote) return;
+
+      const merged = mergeRemoteRoom(local, remote, seatId);
+      if (seatId && !merged.members.some((member) => member.id === seatId)) {
+        ocMutate((current) => {
+          delete current.rooms[roomId];
+          delete current.membership[roomId];
+          delete current.messages[roomId];
+          delete current.lastSentAt[roomId];
+        });
+        setOcActiveRoomId("");
+        setOcHint(t("oc.removedFromRoom"));
+        return;
+      }
+      ocMutate((current) => {
+        current.rooms[roomId] = merged;
+        const membership = current.membership[roomId];
+        const seat = membership ? merged.members.find((member) => member.id === membership.memberId) : undefined;
+        if (membership && seat) {
+          current.membership[roomId] = {
+            ...membership,
+            userNumber: seat.userNumber,
+            nickname: seat.nickname ?? membership.nickname,
+            tag: seat.tag ?? membership.tag,
+          };
+        }
+      });
+    },
+    [ocMutate]
+  );
+
+  /**
+   * Forgets a room locally.
+   *
+   * `dropPlaceholder` is used when leaving a join attempt that never got a seat:
+   * a seated room is kept so it can be reopened from the lobby.
+   */
+  const ocLeaveRoomLocally = useCallback(
+    (roomId: string, notice: string, dropPlaceholder = true) => {
+      ocMutate((current) => {
+        if (dropPlaceholder) {
+          delete current.rooms[roomId];
+          delete current.membership[roomId];
+          delete current.messages[roomId];
+          delete current.lastSentAt[roomId];
+        }
+      });
+      setOcActiveRoomId("");
+      setOcSettingsOpen(false);
+      setOcMembersOpen(false);
+      setOcHint(notice);
+    },
+    [ocMutate]
+  );
+
+  /** Back to the room list without leaving; removes a seatless placeholder. */
+  const ocBackToRooms = () => {
+    setMobileChat(false);
+    setSection("open");
+    if (ocRoom && !ocMembership) ocLeaveRoomLocally(ocRoom.id, "", true);
+  };
+
+  /** Removes a seat, reassigning ownership if the Owner left. */
+  const ocRemoveSeat = useCallback(
+    (roomId: string, seatId: string, reason: string) => {
+      const room = ocRoomSnapshot(roomId);
+      const seat = room?.members.find((member) => member.id === seatId);
+      if (!room || !seat) return;
+      const { room: nextRoom } = removeRoomMember(room, seatId);
+      ocMutate((current) => {
+        current.rooms[roomId] = nextRoom;
+        current.messages[roomId] = appendOpenMessage(current.messages[roomId], {
+          id: uid(),
+          roomId,
+          seatId: "",
+          userNumber: 0,
+          text: `${seatLabel(seat)} ${reason}.`,
+          kind: "system",
+          sentAt: Date.now(),
+        });
+      });
+      ocRoute(roomId, seat.peerId, { type: "oc-remove", roomCode: roomId, seatId });
+      ocBroadcast(roomId, roomToSyncPayload(nextRoom), seat.peerId);
+    },
+    [ocBroadcast, ocMutate, ocRoomSnapshot, ocRoute]
+  );
+
+  /** Single entry point for every inbound Open Chat packet. */
+  const ocHandlePacket = useCallback(
+    (raw: unknown, roomId: string) => {
+      if (!raw || typeof raw !== "object") return;
+      const envelope = raw as { packet?: unknown; target?: unknown };
+      const packet = (envelope.packet ?? raw) as OpenChatPacket;
+      if (!packet || typeof packet !== "object" || typeof packet.type !== "string") return;
+      if (!packet.type.startsWith("oc-")) return;
+
+      const ownerId = activeIdRef.current;
+      const state = ownerId ? dataRef.current.openChat?.[ownerId] : undefined;
+      const room = state?.rooms[roomId];
+      if (!room) return;
+
+      // Host relay: forward a member's packet to its addressed recipient.
+      const relayTarget = typeof envelope.target === "string" ? envelope.target : "";
+      if (relayTarget) {
+        const mine = state?.membership[roomId]?.memberId;
+        const mySeat = room.members.find((member) => member.id === mine);
+        if (mySeat?.role === "owner" && room.members.some((member) => member.peerId === relayTarget)) {
+          ocRoute(roomId, relayTarget, packet);
+        }
+        return;
+      }
+
+      if ("roomCode" in packet && packet.roomCode !== roomId) return;
+
+      const mySeatForControl = room.members.find(
+        (member) => member.id === state?.membership[roomId]?.memberId
+      );
+      const iAmHost = mySeatForControl?.role === "owner";
+
+      switch (packet.type) {
+        case "oc-intro":
+          ocHandleIntro(packet);
+          // Seating changes the roster for everyone; the host publishes it.
+          if (iAmHost) ocSyncRoom(roomId);
+          return;
+        case "oc-welcome": {
+          const snapshot = sanitizeRemoteRoom(
+            {
+              id: roomId,
+              name: packet.roomName,
+              topic: packet.topic,
+              rules: packet.rules,
+              bannedWords: packet.bannedWords,
+              code: room.code,
+              createdAt: room.createdAt,
+              members: packet.members,
+              ownerId: "",
+            },
+            roomId
+          );
+          const mySeat = snapshot?.members.find((member) => member.id === packet.seatId);
+          if (!snapshot || !mySeat) return;
+          ocMutate((current) => {
+            current.rooms[roomId] = { ...snapshot, code: room.code };
+            current.membership[roomId] = {
+              memberId: packet.seatId,
+              userNumber: mySeat.userNumber,
+              peerId: mySeat.peerId,
+              nickname: mySeat.nickname,
+              tag: mySeat.tag,
+            };
+          });
+          setOcBusy("");
+          return;
+        }
+        case "oc-sync":
+          ocApplySync(packet, roomId);
+          return;
+        case "oc-msg": {
+          ocHandleMessage(roomId, packet.message);
+          // Star topology: the host is the only node every member is connected
+          // to, so it re-broadcasts a member's message to the other members.
+          if (iAmHost) {
+            const authorPeerId =
+              room.members.find((member) => member.id === packet.message.seatId)?.peerId ?? "";
+            if (authorPeerId && authorPeerId !== mySeatForControl?.peerId) {
+              ocBroadcast(roomId, packet, authorPeerId);
+            }
+          }
+          return;
+        }
+        case "oc-remove": {
+          const mine = state?.membership[roomId]?.memberId;
+          if (packet.seatId && packet.seatId !== mine) return;
+          ocLeaveRoomLocally(roomId, "You were removed from that room.");
+          return;
+        }
+        case "oc-leave":
+        case "oc-kick":
+          // Only the host maintains the roster; members learn it from oc-sync.
+          if (!iAmHost) return;
+          ocRemoveSeat(roomId, packet.seatId, packet.type === "oc-kick" ? "was removed by a moderator" : "left");
+          return;
+        default:
+          return;
+      }
+    },
+    [ocApplySync, ocHandleIntro, ocHandleMessage, ocLeaveRoomLocally, ocMutate, ocRemoveSeat, ocRoute]
+  );
+
+  const ocHandlePacketRef = useRef(ocHandlePacket);
+  ocHandlePacketRef.current = ocHandlePacket;
+
+  /**
+   * Per-room transport.
+   *
+   * Host: claims a peer id derived from the room code and relays all traffic,
+   * so a 500-member room never needs a full mesh.
+   * Member: dials the host and re-announces itself periodically.
+   */
+  useEffect(() => {
+    if (!active || !ocRoom) return;
+    const roomId = ocRoom.id;
+    const roomCode = ocRoom.code;
+    const isRoomOwner = ocMyMember?.role === "owner";
+    // A pending join has no seat yet; the host assigns one in the welcome.
+    const mySeat = {
+      memberId: ocMembership?.memberId ?? "",
+      userNumber: ocMembership?.userNumber ?? 0,
+      nickname: ocMembership?.nickname,
+      tag: ocMembership?.tag,
+    };
+    let disposed = false;
+    const peer = new Peer(isRoomOwner ? rendezvousId(roomCode) : "", { debug: 0 });
+    const hostPeerId = rendezvousId(roomCode);
+
+    const attach = (conn: DataConnection) => {
+      conn.on("data", (payload) => {
+        if (disposed) return;
+        ocHandlePacketRef.current?.(payload, roomId);
+      });
+      conn.on("error", () => undefined);
+      return conn;
+    };
+
+    const introduce = (conn: DataConnection) => {
+      if (!conn.open) return;
+      conn.send({
+        packet: {
+          type: "oc-intro",
+          roomCode,
+          requestId: uid(),
+          memberId: mySeat.memberId,
+          peerId: peer.id,
+          userNumber: mySeat.userNumber,
+          nickname: mySeat.nickname,
+          tag: mySeat.tag,
+        } satisfies OpenChatPacket,
+        from: activeIdRef.current,
+      });
+    };
+
+    const dialHost = () => {
+      if (disposed || isRoomOwner || !peer.open) return;
+      const existing = ocConnectionTo(hostPeerId);
+      if (existing?.open) {
+        introduce(existing);
+        return;
+      }
+      const conn = attach(peer.connect(hostPeerId, { reliable: true }));
+      conn.on("open", () => {
+        if (disposed) return;
+        ocPeersRef.current.set(hostPeerId, peer);
+        introduce(conn);
+      });
+    };
+
+    peer.on("open", () => {
+      if (disposed) return;
+      setOcBusy("");
+      dialHost();
+    });
+    peer.on("connection", (conn) => {
+      if (disposed) return;
+      attach(conn);
+    });
+    peer.on("error", (error) => {
+      if (disposed) return;
+      if (error.type === "peer-unavailable") setOcBusy(t("oc.hostOffline"));
+      else if (error.type === "unavailable-id") setOcBusy(t("oc.hostedElsewhere"));
+    });
+
+    const retry = window.setInterval(() => {
+      if (disposed) return;
+      if (isRoomOwner) return;
+      dialHost();
+    }, 12000);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(retry);
+      if (ocPeersRef.current.get(hostPeerId)?.id === peer.id) ocPeersRef.current.delete(hostPeerId);
+      try { peer.destroy(); } catch { /* ignore */ }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active?.id, ocRoom?.id, ocRoom?.code, ocIsOwner]);
+
+  useEffect(() => {
+    const node = ocFeedRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [ocMessages.length, ocActiveRoomId]);
+
+  /* --------------------------- open chat actions -------------------------- */
+
+  const ocCreateRoom = (name: string, topic: string, rules: string) => {
+    if (!active) return;
+    if (ocJoinedRooms.length >= OPEN_CHAT_MAX_ROOMS_PER_USER) {
+      setOcHint(t("oc.tooManyRooms", { count: OPEN_CHAT_MAX_ROOMS_PER_USER }));
+      return;
+    }
+    const code = makeCode();
+    const seatId = uid();
+    // Each new room hands the owner a default handle; they can rename in settings.
+    const handle = { nickname: defaultNickname(1), tag: nextTag(defaultNickname(1), []) };
+    const room: OpenChatRoom = {
+      id: code,
+      name,
+      topic,
+      code,
+      ownerId: seatId,
+      members: [
+        {
+          id: seatId,
+          peerId: `chsyp-oc-${code}`,
+          role: "owner",
+          userNumber: 1,
+          nickname: handle.nickname,
+          tag: handle.tag,
+          joinedAt: Date.now(),
+        },
+      ],
+      rules,
+      bannedWords: [],
+      createdAt: Date.now(),
+    };
+    ocMutate((current) => {
+      current.rooms[code] = room;
+      current.membership[code] = {
+        memberId: seatId,
+        userNumber: 1,
+        peerId: room.members[0].peerId,
+        nickname: handle.nickname,
+        tag: handle.tag,
+      };
+      current.messages[code] = [{
+        id: uid(),
+        roomId: code,
+        seatId: "",
+        userNumber: 0,
+        text: t("oc.roomCreated", { code }),
+        kind: "system",
+        sentAt: Date.now(),
+      }];
+    });
+    setOcActiveRoomId(code);
+    setOcLobbyOpen(false);
+    setOcHint("");
+  };
+
+  const ocJoinRoom = (rawCode: string) => {
+    if (!active) return;
+    const code = normalizeRoomCode(rawCode);
+    if (!isValidRoomCode(code)) {
+      setOcHint(t("oc.joinInvalid"));
+      return;
+    }
+    if (activeOpenChat.rooms[code]) {
+      setOcActiveRoomId(code);
+      setOcLobbyOpen(false);
+      return;
+    }
+    if (ocJoinedRooms.length >= OPEN_CHAT_MAX_ROOMS_PER_USER) {
+      setOcHint(t("oc.tooManyRooms", { count: OPEN_CHAT_MAX_ROOMS_PER_USER }));
+      return;
+    }
+    setOcBusy(t("oc.joinBusy"));
+    ocMutate((current) => {
+      current.rooms[code] = {
+        id: code,
+        name: t("oc.roomCodeTitle", { code }),
+        topic: "",
+        code,
+        ownerId: "",
+        members: [],
+        rules: "",
+        bannedWords: [],
+        createdAt: Date.now(),
+      };
+      current.messages[code] = [];
+    });
+    setOcActiveRoomId(code);
+    setOcLobbyOpen(false);
+  };
+
+  const ocSendMessage = (raw: string) => {
+    const text = raw.trim();
+    if (!ocRoom || !ocMembership || !active) return;
+    const state = activeOpenChat;
+    if ((state.bans[ocRoom.id] ?? []).includes(ocMembership.peerId)) {
+      setOcHint(t("oc.banned"));
+      return;
+    }
+    if (!text) return;
+    if (text.length > MSG_LIMIT_LONG) {
+      setOcHint(t("oc.tooLong", { count: MSG_LIMIT_LONG }));
+      return;
+    }
+    const wait = slowModeWaitMs(state.lastSentAt[ocRoom.id] ?? 0, Date.now(), true);
+    if (wait > 0) {
+      setOcHint(t("oc.slowWait", { seconds: Math.ceil(wait / 1000) }));
+      return;
+    }
+
+    const message: OpenChatMessage = {
+      id: uid(),
+      roomId: ocRoom.id,
+      seatId: ocMembership.memberId,
+      userNumber: ocMembership.userNumber,
+      senderName: myHandleLabel,
+      text: maskBannedWords(text, ocRoom.bannedWords),
+      kind: "text",
+      sentAt: Date.now(),
+    };
+    ocAppendMessage(ocRoom.id, message);
+    ocMutate((current) => {
+      current.lastSentAt[ocRoom.id] = Date.now();
+    });
+    setOcComposerText("");
+    ocBroadcast(ocRoom.id, { type: "oc-msg", roomCode: ocRoom.id, message });
+  };
+
+  /**
+   * Renames this seat in the active room. The tag is kept when the nickname is
+   * unchanged and re-rolled only when it would collide with the same nickname
+   * already in the room, so members stay recognisable.
+   */
+  const ocRenameSelf = (raw: string) => {
+    if (!ocRoom || !ocMembership) return;
+    const nickname = sanitizeNickname(raw);
+    if (!isValidNickname(nickname)) {
+      setOcHint(t("oc.nicknameInvalid"));
+      return;
+    }
+    const others = ocRoom.members
+      .filter((member): member is typeof member & { nickname: string; tag: number } =>
+        member.id !== ocMembership.memberId
+        && typeof member.nickname === "string"
+        && typeof member.tag === "number"
+      )
+      .map((member) => ({ nickname: member.nickname, tag: member.tag }));
+    const clash = others.some((item) => item.nickname === nickname);
+    const tag = clash ? nextTag(nickname, others) : ocMembership.tag ?? nextTag(nickname, others);
+    const nextRoom: OpenChatRoom = {
+      ...ocRoom,
+      members: ocRoom.members.map((member) =>
+        member.id === ocMembership.memberId ? { ...member, nickname, tag } : member
+      ),
+    };
+    ocMutate((current) => {
+      current.rooms[ocRoom.id] = nextRoom;
+      const mine = current.membership[ocRoom.id];
+      if (mine) current.membership[ocRoom.id] = { ...mine, nickname, tag };
+    });
+    ocBroadcast(ocRoom.id, roomToSyncPayload(nextRoom));
+    setOcHint(t("oc.nicknameSaved"));
+  };
+
+  const ocPromote = (seatId: string) => {
+    if (!ocRoom || !ocIsOwner) return;
+    if (!canPromoteToAdmin(ocRoom)) {
+      setOcHint(t("oc.adminLimit", { count: OPEN_CHAT_MAX_ADMINS }));
+      return;
+    }
+    const target = ocRoom.members.find((member) => member.id === seatId);
+    if (!target || target.role !== "member") return;
+    const nextRoom: OpenChatRoom = {
+      ...ocRoom,
+      members: ocRoom.members.map((member) =>
+        member.id === seatId ? { ...member, role: "admin" as const } : member
+      ),
+    };
+    ocMutate((current) => {
+      current.rooms[ocRoom.id] = nextRoom;
+    });
+    ocSystemNotice(ocRoom.id, t("oc.promoted", { name: seatLabel(target) }));
+    ocBroadcast(ocRoom.id, roomToSyncPayload(nextRoom));
+  };
+
+  const ocDemote = (seatId: string) => {
+    if (!ocRoom || !ocIsOwner) return;
+    const target = ocRoom.members.find((member) => member.id === seatId);
+    if (!target || target.role !== "admin") return;
+    const nextRoom: OpenChatRoom = {
+      ...ocRoom,
+      members: ocRoom.members.map((member) =>
+        member.id === seatId ? { ...member, role: "member" as const } : member
+      ),
+    };
+    ocMutate((current) => {
+      current.rooms[ocRoom.id] = nextRoom;
+    });
+    ocSystemNotice(ocRoom.id, t("oc.demoted", { name: seatLabel(target) }));
+    ocBroadcast(ocRoom.id, roomToSyncPayload(nextRoom));
+  };
+
+  const ocKick = (seatId: string) => {
+    if (!ocRoom || !ocCanModerate) return;
+    if (seatId === ocMySeatId) return;
+    const target = ocRoom.members.find((member) => member.id === seatId);
+    if (!target) return;
+    // Ban the peer id so the same device cannot walk straight back in.
+    ocMutate((current) => {
+      const list = current.bans[ocRoom.id] ?? [];
+      if (!list.includes(target.peerId)) {
+        current.bans[ocRoom.id] = [...list, target.peerId].slice(-500);
+      }
+    });
+    ocRemoveSeat(ocRoom.id, seatId, ocIsOwner ? t("oc.kickedByOwnerVerb") : t("oc.kickedByAdminVerb"));
+  };
+
+  const ocUpdateSettings = (patch: {
+    name?: string;
+    topic?: string;
+    rules?: string;
+    bannedWords?: string[];
+  }) => {
+    if (!ocRoom || !ocCanModerate) return;
+    const nextRoom: OpenChatRoom = {
+      ...ocRoom,
+      name: patch.name ?? ocRoom.name,
+      topic: patch.topic ?? ocRoom.topic,
+      rules: patch.rules ?? ocRoom.rules,
+      bannedWords: patch.bannedWords ? normalizeBannedWords(patch.bannedWords) : ocRoom.bannedWords,
+    };
+    ocMutate((current) => {
+      current.rooms[ocRoom.id] = nextRoom;
+    });
+    ocSyncRoom(ocRoom.id);
+    setOcSettingsOpen(false);
+    setOcHint(t("oc.settingsSaved"));
+  };
+
+  const ocLeaveRoom = () => {
+    if (!ocRoom || !ocMembership) return;
+    const seat = ocMembership.memberId;
+    ocBrowserBroadcastLeave(ocRoom.id, seat);
+    if (ocIsOwner) {
+      const remaining = ocRoom.members.filter((member) => member.id !== seat);
+      if (remaining.length > 0) {
+        const { room: nextRoom } = removeRoomMember(ocRoom, seat);
+        ocMutate((current) => {
+          current.rooms[ocRoom.id] = nextRoom;
+        });
+        ocBroadcast(ocRoom.id, roomToSyncPayload(nextRoom));
+      }
+    } else {
+      // Remove our seat from the roster we already hold, then tell the host.
+      const nextRoom: OpenChatRoom = { ...ocRoom, members: ocRoom.members.filter((m) => m.id !== seat) };
+      ocMutate((current) => {
+        current.rooms[ocRoom.id] = nextRoom;
+      });
+      ocSendToSeat(ocRoom.id, ocRoom.members.find((m) => m.role === "owner")?.peerId ?? "", {
+        type: "oc-leave",
+        roomCode: ocRoom.id,
+        seatId: seat,
+        peerId: ocMembership.peerId,
+      });
+      ocBroadcast(ocRoom.id, roomToSyncPayload(nextRoom));
+    }
+    ocLeaveRoomLocally(ocRoom.id, "You left the room.");
+  };
+
+  const ocDeleteRoom = () => {
+    if (!ocRoom || !ocIsOwner) return;
+    ocBroadcast(ocRoom.id, { type: "oc-remove", roomCode: ocRoom.id, seatId: "" });
+    ocLeaveRoomLocally(ocRoom.id, "Room deleted.");
+  };
+
+  /** Announces the leave to the host before the transport tears down. */
+  const ocBrowserBroadcastLeave = (roomId: string, seatId: string) => {
+    const room = ocRoomSnapshot(roomId);
+    if (!room) return;
+    const hostSeat = room.members.find((member) => member.role === "owner");
+    if (!hostSeat) return;
+    const conn = ocConnectionTo(hostSeat.peerId);
+    if (conn) {
+      conn.send({
+        packet: { type: "oc-leave", roomCode: roomId, seatId, peerId: "" } satisfies OpenChatPacket,
+        from: activeIdRef.current,
+      });
+    }
+  };
 
   /* -------------------------------- transport ----------------------------- */
 
@@ -2347,7 +3763,7 @@ function App() {
         const friend = (draft.friends[ownerId] ?? []).find((item) => item.id === packet.senderId);
         if (friend && friend.relation !== "blocked") friend.relation = "blockedByThem";
       });
-      setToast("This connection was blocked by your friend.");
+      setToast(t("toast.blockedByFriend"));
       window.setTimeout(() => conn.close(), 80);
       return;
     }
@@ -2375,13 +3791,13 @@ function App() {
         const friend = (draft.friends[ownerId] ?? []).find((item) => item.id === packet.senderId);
         if (friend?.deleteRequest?.id === packet.requestId) delete friend.deleteRequest;
       });
-      setToast("Your friend chose to keep the connection.");
+      setToast(t("toast.keptConnection"));
       return;
     }
 
     if (packet.type === "delete-confirm") {
       removeFriendLocally(ownerId, packet.senderId);
-      setToast("The connection was permanently deleted.");
+      setToast(t("toast.deletedConnection"));
       return;
     }
 
@@ -2392,7 +3808,7 @@ function App() {
     }
 
     if (packet.type === "purge-reject") {
-      setToast("Your friend declined to erase the conversation.");
+      setToast(t("toast.purgeDeclined"));
       return;
     }
 
@@ -2401,7 +3817,7 @@ function App() {
         if (draft.messages[ownerId]) delete draft.messages[ownerId][packet.senderId];
       });
       forgetChatMeta(ownerId, packet.senderId);
-      setToast("All conversation data with that friend was erased.");
+      setToast(t("toast.purgeDone"));
       return;
     }
 
@@ -2436,7 +3852,7 @@ function App() {
       }
       if (packet.action === "friend-removed") {
         removeFriendLocally(ownerId, packet.senderId);
-        setToast(`${neighbour.nickname} removed the connection after remaining offline.`);
+        setToast(t("friend.removedOffline", { name: neighbour.nickname }));
       }
       conn.send({ type: "control-ack", eventId: packet.eventId } satisfies Packet);
       return;
@@ -2451,7 +3867,7 @@ function App() {
       const gone = ownerFriends.find((item) => item.id === packet.senderId);
       if (gone && gone.peerId === packet.peerId) {
         removeFriendLocally(ownerId, packet.senderId);
-        setToast(`${gone.nickname} deleted their account and was removed from your list.`);
+        setToast(t("friend.accountDeleted", { name: gone.nickname }));
       }
       conn.send({ type: "account-deleted-ack", senderId: ownerId } satisfies Packet);
       return;
@@ -2573,7 +3989,7 @@ function App() {
               spawn(attempt + 1);
             }, 2000 * (attempt + 1));
           } else {
-            setToast("This identity is already open in another tab or device.");
+            setToast(t("toast.onlineIdTaken"));
           }
         } else if (["network", "server-error", "socket-error", "socket-closed"].includes(error.type)) {
           setNetworkState("offline");
@@ -2644,7 +4060,7 @@ function App() {
           if ((payload as Packet).type !== "account-deleted-ack") return;
           release();
           settle(tombstone.peerId, target.peerId);
-          setToast("A former friend was told this account no longer exists.");
+          setToast(t("toast.formerFriendTold"));
         });
         conn.on("error", release);
         conn.on("close", () => inFlight.delete(target.peerId));
@@ -2704,7 +4120,14 @@ function App() {
 
   const handleCopy = (text: string, label = "Copied") => {
     if (!text) return;
-    copyText(text).then((ok) => notify(ok ? label : "Copying is blocked in this browser"));
+    copyText(text).then((ok) => notify(ok ? label : t("common.copyFailed")));
+  };
+
+  /** Records Terms acceptance for a brand-new identity at creation time. */
+  const recordTermsFor = (accountId: string) => {
+    const next = acceptTerms(loadTerms().records, accountId);
+    setTerms(next);
+    saveTerms(next);
   };
 
   const createFirstAccount = (profile: Profile) => {
@@ -2712,6 +4135,7 @@ function App() {
       draft.accounts.push(profile);
       ensureOwnerBuckets(draft, profile.id);
     });
+    if (onboardingTermsAccepted) recordTermsFor(profile.id);
     setActiveId(profile.id);
   };
 
@@ -2721,9 +4145,12 @@ function App() {
       draft.accounts.push(profile);
       ensureOwnerBuckets(draft, profile.id);
     });
+    // The create dialog requires its own consent checkbox, so record it here
+    // rather than prompting a second time straight afterwards.
+    recordTermsFor(profile.id);
     setActiveId(profile.id);
     setModal(null);
-    notify("New identity created on this device.");
+    notify(t("identity.created"));
   };
 
   const saveProfile = (nickname: string, bio: string, avatarImage: string | null) => {
@@ -2749,7 +4176,7 @@ function App() {
       }
     });
     setModal(null);
-    notify("Profile updated.");
+    notify(t("identity.saved"));
   };
 
   const deleteActiveAccount = () => {
@@ -2789,7 +4216,7 @@ function App() {
     setReadState((prev) => { const next = { ...prev }; delete next[accountId]; return next; });
     setActiveId(data.accounts.find((account) => account.id !== accountId)?.id ?? "");
     setModal(null);
-    notify(targets.length ? "Identity deleted — friends will be told when they next connect." : "Identity deleted.");
+    notify(targets.length ? t("identity.deletedWithNotices") : t("identity.deleted"));
   };
 
   const eraseDevice = () => {
@@ -2797,20 +4224,22 @@ function App() {
     connectionsRef.current.clear();
     [STORAGE_KEY, DRAFTS_KEY, READ_KEY, THEME_KEY, LINKS_KEY, LONG_MSG_KEY, SHOW_ICONS_KEY].forEach((key) => safeStorageRemove(key));
     safeSessionRemove(SESSION_KEY);
+    removeTerms();
+    setTerms({ version: 1, records: [] });
     setData(emptyData());
     setDrafts({});
     setReadState({});
     setActiveId("");
     setSelected("");
     setModal(null);
-    notify("Every local trace was erased.");
+    notify(t("toast.erasedAll"));
   };
 
   const finishInvite = useCallback((profile: Profile) => {
     const owner = dataRef.current.accounts.find((account) => account.id === activeIdRef.current);
     if (!owner) return;
     if (profile.id === owner.id) {
-      setInviteStatus("You cannot add the same identity.");
+      setInviteStatus(t("add.cannotAddSelf"));
       return;
     }
     const localIdentity = dataRef.current.accounts.find((account) => account.id === profile.id);
@@ -2828,8 +4257,8 @@ function App() {
     } else {
       addOrUpdateFriend(owner.id, profile);
     }
-    setInviteStatus(`Connected to ${profile.nickname}. You can close this window.`);
-    notify(`${profile.nickname} is now your friend.`);
+    setInviteStatus(t("add.connectedName", { name: profile.nickname }));
+    notify(t("add.friendNow", { name: profile.nickname }));
     if (owner.peerId < profile.peerId) window.setTimeout(() => connectToRef.current?.(profile.peerId), 300);
   }, [addOrUpdateFriend, mutate]);
 
@@ -2839,10 +4268,10 @@ function App() {
     invitePeerRef.current?.destroy();
     const code = makeCode();
     setInviteCode(code);
-    setInviteStatus("Opening the rendezvous...");
+    setInviteStatus(t("add.openingShort"));
     const invitePeer = new Peer(`${INVITE_PREFIX}${code}`, { debug: 0 });
     invitePeerRef.current = invitePeer;
-    invitePeer.on("open", () => setInviteStatus("Ready. Keep this window open while your friend enters it."));
+    invitePeer.on("open", () => setInviteStatus(t("add.readyShort")));
     invitePeer.on("connection", (conn) => {
       conn.on("open", () => conn.send({ type: "invite-intro", profile: owner } satisfies Packet));
       conn.on("data", (payload) => {
@@ -2852,9 +4281,9 @@ function App() {
     });
     invitePeer.on("error", (error) => {
       if (error.type === "unavailable-id") {
-        setInviteStatus("That number was busy. Generating another...");
+        setInviteStatus(t("add.busyShort"));
         window.setTimeout(generateInvite, 300);
-      } else setInviteStatus("Could not open the rendezvous. Check your connection.");
+      } else setInviteStatus(t("add.failedShort"));
     });
   }, [finishInvite]);
 
@@ -2862,14 +4291,14 @@ function App() {
     const owner = dataRef.current.accounts.find((account) => account.id === activeIdRef.current);
     const peer = peerRef.current;
     if (!owner || !peer?.open) {
-      setInviteStatus("Chasy P is offline. Reconnect before using a number.");
+      setInviteStatus(t("add.offline"));
       return;
     }
-    setInviteStatus("Looking for that number...");
+    setInviteStatus(t("add.lookingShort"));
     const conn = peer.connect(`${INVITE_PREFIX}${code}`, { reliable: true, metadata: { kind: "invite" } });
     const timeout = window.setTimeout(() => {
       if (!conn.open) {
-        setInviteStatus("No active number was found. Ask your friend to keep it open.");
+        setInviteStatus(t("add.notFoundShort"));
         conn.close();
       }
     }, 9000);
@@ -2881,7 +4310,7 @@ function App() {
       const packet = payload as Packet;
       if (packet.type === "invite-intro") finishInvite(packet.profile);
     });
-    conn.on("error", () => setInviteStatus("The connection failed. Check the number and try again."));
+    conn.on("error", () => setInviteStatus(t("add.connectionFailedShort")));
   };
 
   const closeAddDialog = () => {
@@ -2901,11 +4330,11 @@ function App() {
         .filter(([, at]) => (at as number) > 0)
     );
     if (!Object.keys(stamps).length) {
-      notify("Nothing unread.");
+      notify(t("toast.nothingUnread"));
       return;
     }
     setReadState((prev) => ({ ...prev, [active.id]: { ...(prev[active.id] ?? {}), ...stamps } }));
-    notify("Everything marked as read.");
+    notify(t("toast.allRead"));
   };
 
   const exportConversation = () => {
@@ -2913,7 +4342,7 @@ function App() {
     const lines = messages.map((message) => {
       const who = message.senderId === active.id ? active.nickname : message.senderName;
       const stamp = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(message.sentAt);
-      const body = message.kind === "deletion-log" ? "[deleted a message]" : message.kind === "sticker" ? `[sticker] ${message.text}` : message.text;
+      const body = message.kind === "deletion-log" ? t("messages.deletedBody") : message.kind === "sticker" ? t("export.sticker", { text: message.text }) : message.text;
       return `[${stamp}] ${who}: ${body}`;
     });
     const header = `Chasy P conversation export — ${conversationName}\nExported ${new Date().toLocaleString()}\n${"-".repeat(40)}\n`;
@@ -2927,9 +4356,9 @@ function App() {
       link.click();
       document.body.removeChild(link);
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      notify("Conversation exported as text.");
+      notify(t("toast.exported"));
     } catch {
-      notify("Export blocked by this browser.");
+      notify(t("toast.exportTextBlocked"));
     }
   };
 
@@ -2944,9 +4373,9 @@ function App() {
       link.click();
       document.body.removeChild(link);
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      notify("Backup exported");
+      notify(t("toast.backupExported"));
     } catch {
-      notify("Export blocked — use Import to paste JSON instead.");
+      notify(t("toast.backupBlocked"));
     }
   };
 
@@ -2964,16 +4393,16 @@ function App() {
       setSelected("");
       setModal(null);
       setImportText("");
-      notify("Backup restored");
+      notify(t("toast.restored"));
     } catch {
-      notify("Import failed — that file is not a Chasy P backup.");
+      notify(t("toast.importFailed"));
     }
   };
 
   const handleImportFile = (file: File) => {
     const reader = new FileReader();
     reader.onload = () => applyImport(String(reader.result));
-    reader.onerror = () => notify("Could not read that file.");
+    reader.onerror = () => notify(t("toast.importReadFailed"));
     reader.readAsText(file);
   };
 
@@ -3004,7 +4433,7 @@ function App() {
     if (typeof payload.showFriendIcons === "boolean") setShowFriendIcons(payload.showFriendIcons);
     setActiveId(parsed.accounts[0]?.id ?? "");
     setSelected("");
-    notify("Data received from your other device.");
+    notify(t("toast.transferReceived"));
     return true;
   }, []);
 
@@ -3135,7 +4564,7 @@ function App() {
     const authored = removed.filter((message) => message.senderId === active.id && message.kind !== "deletion-log").length;
     setCheckedMessages([]);
     setSelectionMode(false);
-    notify(authored ? `${removed.length} deleted · ${authored} deletion log${authored === 1 ? "" : "s"} sent` : `${removed.length} entr${removed.length === 1 ? "y" : "ies"} deleted here`);
+    notify(authored ? t("messages.deletedSummary", { deleted: removed.length, logs: authored }) : t("messages.deletedHereSummary", { deleted: removed.length }));
   };
 
   const deleteSingleMessage = (message: ChatMessage) => {
@@ -3146,7 +4575,7 @@ function App() {
       draft.messages[active.id][selectedChatId] = thread.filter((item) => item.id !== message.id);
     });
     broadcastDeletions([message]);
-    notify(message.kind === "deletion-log" ? "Deletion log removed" : "Message deleted");
+    notify(message.kind === "deletion-log" ? t("messages.deleteLog") : t("friends.deletedMessage"));
   };
 
   const clearMyHistory = () => {
@@ -3160,19 +4589,19 @@ function App() {
     setModal(null);
     setSelectionMode(false);
     setCheckedMessages([]);
-    notify("Your local history was deleted.");
+    notify(t("delete.historyCleared"));
   };
 
   const requestPurge = () => {
     if (!active || !selectedFriend) return;
     const conn = connectionsRef.current.get(selectedFriend.peerId);
     if (!conn?.open) {
-      notify("Both people must be online to erase everything.");
+      notify(t("toast.eraseBothOnline"));
       return;
     }
     conn.send({ type: "purge-request", requestId: uid(), senderId: active.id } satisfies Packet);
     setModal(null);
-    notify("Erase request sent. Your friend must agree.");
+    notify(t("toast.purgeSent"));
   };
 
   const answerPurge = (accept: boolean) => {
@@ -3180,7 +4609,7 @@ function App() {
     const friend = friends.find((item) => item.id === incomingPurge.friendId);
     const conn = friend ? connectionsRef.current.get(friend.peerId) : undefined;
     if (!friend || !conn?.open) {
-      notify("Your friend must be online to finish this request.");
+      notify(t("toast.friendMustBeOnline"));
       setIncomingPurge(null);
       return;
     }
@@ -3196,7 +4625,7 @@ function App() {
       forgetChatMeta(active.id, friend.id);
     }
     setIncomingPurge(null);
-    notify(accept ? "All conversation data was erased for both sides." : "The conversation was kept.");
+    notify(accept ? t("toast.purgeBoth") : t("toast.purgeKept"));
   };
 
   const blockFriend = () => {
@@ -3209,7 +4638,7 @@ function App() {
     });
     window.setTimeout(() => conn?.close(), 80);
     setModal(null);
-    notify("Connection blocked. You can restore it without a new number.");
+    notify(t("toast.blocked"));
   };
 
   const unblockFriend = () => {
@@ -3231,7 +4660,7 @@ function App() {
       });
     }
     setModal(null);
-    notify("Connection restored.");
+    notify(t("toast.unblocked"));
   };
 
   const requestDeleteFriend = () => {
@@ -3247,7 +4676,7 @@ function App() {
       if (friend) friend.deleteRequest = { id: requestId, direction: "out", requestedAt };
     });
     setModal(null);
-    notify(conn?.open ? "Delete request sent. Your friend must approve it." : "Delete request saved. If friend remains offline for 1 month, you can finalize removal.");
+    notify(conn?.open ? t("toast.deleteRequested") : t("toast.deleteRequestedOffline"));
   };
 
   /**
@@ -3259,7 +4688,7 @@ function App() {
     const name = friend.nickname;
     queueControl(active.id, friend, "friend-removed", { at: Date.now() });
     removeFriendLocally(active.id, friend.id);
-    notify(`${name} was removed after remaining offline for 1 month following your deletion request.`);
+    notify(t("friend.removedAfterMonth", { name }));
   };
 
   const answerDeleteRequest = (accept: boolean) => {
@@ -3267,7 +4696,7 @@ function App() {
     const friend = friends.find((item) => item.id === incomingDelete.friendId);
     const conn = friend ? connectionsRef.current.get(friend.peerId) : undefined;
     if (!friend || !conn?.open) {
-      notify("Your friend must be online to finish this request.");
+      notify(t("toast.friendMustBeOnline"));
       return;
     }
     conn.send({ type: accept ? "delete-confirm" : "delete-reject", requestId: incomingDelete.requestId, senderId: active.id } as Packet);
@@ -3277,7 +4706,7 @@ function App() {
       if (target) delete target.deleteRequest;
     });
     setIncomingDelete(null);
-    notify(accept ? "The connection was permanently deleted." : "The connection was kept.");
+    notify(accept ? t("toast.deletedConnection") : t("toast.connectionKept"));
   };
 
   const createGroup = (name: string, memberIds: string[]) => {
@@ -3388,6 +4817,153 @@ function App() {
   );
   const onlineFriendCount = friends.filter((friend) => friend.relation === "active" && onlinePeers.has(friend.peerId)).length;
 
+  /* ------------------------------ public square ----------------------------- */
+
+  const squareState = active ? data.square?.[active.id] : undefined;
+  const squarePosts = squareState?.posts ?? [];
+  const squareConfigured = isSquareConfigured(squareState?.config);
+  const squareSenderHash = active ? senderHash(active.id) : "";
+  const squareHandleLabel = squareState?.handle
+    ? `${squareState.handle.nickname}#${squareState.handle.tag}`
+    : active
+      ? openChatLabel(null, 1)
+      : "";
+
+  /** Writes only this account's square slice. */
+  const squareMutate = useCallback(
+    (recipe: (state: SquareState) => void) => {
+      const ownerId = activeIdRef.current;
+      if (!ownerId) return;
+      mutate((draft) => {
+        if (!draft.square) draft.square = {};
+        if (!draft.square[ownerId]) {
+          draft.square[ownerId] = { posts: [], config: { url: "", anonKey: "" } };
+        }
+        recipe(draft.square[ownerId]);
+      });
+    },
+    [mutate]
+  );
+
+  /**
+   * Merges freshly fetched rows into the cache by client id. Rows are trusted
+   * only after `rowToPost` has clamped them, so a hostile project cannot inject
+   * markup or an oversized body.
+   */
+  const squareMerge = useCallback(
+    (rows: SquareRow[]) => {
+      const incoming = rows.map((row) => rowToPost(row)).filter((post): post is SquarePost => !!post);
+      if (!incoming.length) return;
+      squareMutate((state) => {
+        const byClient = new Map(state.posts.map((post) => [post.clientId, post]));
+        for (const post of incoming) byClient.set(post.clientId, post);
+        state.posts = Array.from(byClient.values())
+          .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))
+          .slice(-SQUARE_CACHE_LIMIT);
+      });
+    },
+    [squareMutate]
+  );
+
+  const squareRefresh = useCallback(async () => {
+    const config = dataRef.current.square?.[activeIdRef.current ?? ""]?.config;
+    if (!isSquareConfigured(config)) {
+      setSquareError(tGlobal("square.connectRequired"));
+      return;
+    }
+    setSquareBusy(true);
+    setSquareError("");
+    try {
+      const response = await fetch(buildReadUrl(config!), {
+        headers: squareHeaders(config!),
+        method: "GET",
+      });
+      if (!response.ok) throw new Error(String(response.status));
+      const rows = (await response.json()) as SquareRow[];
+      squareMerge(Array.isArray(rows) ? rows.slice(-SQUARE_CACHE_LIMIT) : []);
+    } catch {
+      setSquareError(tGlobal("square.offline"));
+    } finally {
+      setSquareBusy(false);
+    }
+  }, [squareMerge]);
+
+  const squareSend = useCallback(
+    async (body: string, kind: "post" | "reply", replyTo: SquarePost | null) => {
+      const ownerId = activeIdRef.current;
+      const state = ownerId ? dataRef.current.square?.[ownerId] : undefined;
+      const config = state?.config;
+      if (!ownerId || !isSquareConfigured(config)) {
+        setSquareError(tGlobal("square.connectRequired"));
+        return;
+      }
+      const limit = kind === "reply" ? SQUARE_REPLY_MAX : SQUARE_POST_MAX;
+      const trimmed = body.trim().slice(0, limit);
+      if (!trimmed) return;
+      const handle = state?.handle ?? { nickname: "user1", tag: "0000" };
+      const clientId = `${senderHash(ownerId)}-${Date.now().toString(36)}-${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
+      const optimistic: SquarePost = {
+        id: clientId,
+        roomCode: SQUARE_ROOM_CODE,
+        kind,
+        nickname: handle.nickname,
+        tag: handle.tag,
+        body: trimmed,
+        replyTo: replyTo?.id ?? null,
+        senderHash: squareSenderHash,
+        clientId,
+        createdAt: new Date().toISOString(),
+      };
+      squareMerge([
+        {
+          id: optimistic.id,
+          room_code: optimistic.roomCode,
+          kind: optimistic.kind,
+          nickname: optimistic.nickname,
+          tag: optimistic.tag,
+          body: optimistic.body,
+          reply_to: optimistic.replyTo,
+          sender_hash: optimistic.senderHash,
+          client_id: optimistic.clientId,
+          created_at: optimistic.createdAt,
+        },
+      ]);
+      setSquareBusy(true);
+      setSquareError("");
+      try {
+        const response = await fetch(buildInsertUrl(config!), {
+          method: "POST",
+          headers: { ...squareHeaders(config!), Prefer: "return=representation,resolution=merge-duplicates" },
+          body: JSON.stringify([
+            {
+              room_code: SQUARE_ROOM_CODE,
+              kind: kind === "reply" ? "reply" : "msg",
+              nickname: handle.nickname,
+              tag: handle.tag,
+              body: trimmed,
+              reply_to: replyTo?.id ?? null,
+              sender_hash: squareSenderHash,
+              client_id: clientId,
+            },
+          ]),
+        });
+        if (!response.ok) throw new Error(String(response.status));
+        const rows = (await response.json()) as SquareRow[];
+        if (Array.isArray(rows) && rows.length) squareMerge(rows);
+        setToast(tGlobal("square.posted"));
+      } catch {
+        // The optimistic copy stays visible; the retry hint tells the user it
+        // is not on the shared table yet.
+        setSquareError(tGlobal("square.postFailed"));
+      } finally {
+        setSquareBusy(false);
+      }
+    },
+    [squareMerge, squareSenderHash]
+  );
+
   /* --------------------------------- render ------------------------------- */
 
   if (!active && data.accounts.length === 0) {
@@ -3398,6 +4974,8 @@ function App() {
           theme={theme}
           onTheme={setTheme}
           onTransfer={() => setModal("transfer-receive")}
+          termsAccepted={onboardingTermsAccepted}
+          onAcceptTerms={() => setOnboardingTermsAccepted(true)}
         />
         <AnimatePresence>
           {modal === "transfer-receive" && (
@@ -3426,6 +5004,11 @@ function App() {
   const conversationProfile = selectedFriend ?? (selectedGroup ? { nickname: selectedGroup.name, color: "#171A21" } : null);
   const chatLimit = selectedGroup ? selectedGroup.members.length * GROUP_PER_MEMBER : DIRECT_LIMIT;
   const composerLocked = Boolean(selectedFriend && selectedFriend.relation !== "active");
+  const ocAvailable = Boolean(active);
+
+  // Read-only gate shown when this identity has not accepted the current Terms
+  // (a restored backup, or new Terms). Declining leaves the app read-only.
+  const termsGateOpen = !termsSatisfied;
   const theirReceipt = selectedFriend ? data.receipts[active.id]?.[selectedFriend.id] ?? 0 : 0;
 
   const typingNow = Object.entries(typing).filter(([, info]) => info.chatId === selectedChatId && Date.now() - info.at <= 4000);
@@ -3436,16 +5019,33 @@ function App() {
     : "";
 
   return (
-    <main className="app-shell">
+    <main className={termsGateOpen ? "app-shell app-locked" : "app-shell"}>
+      {termsGateOpen && (
+        <div className="terms-lock" role="region" aria-label={t("terms.requiredTitle")}>
+          <div className="terms-lock-card">
+            <ScrollText size={20} />
+            <div>
+              <strong>{t("terms.lock.title")}</strong>
+              <p>
+                This identity has not accepted Terms version {TERMS_VERSION} yet. Chasy P stays
+                read-only until you agree.
+              </p>
+              <button className="primary-button small" onClick={() => setTermsReview(true)}>
+                Read and accept
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <aside className={`sidebar ${mobileChat ? "mobile-hidden" : ""}`}>
         <div className="sidebar-topbar">
           <BrandMark compact />
           <div className="topbar-actions">
-            <div className="network-badge" title={`Network: ${networkState}`}>
+            <div className="network-badge" title={t("network.title", { state: networkState })}>
               <span className={`network-dot ${networkState}`} />
-              <span>{networkState === "online" ? `${onlineFriendCount} online` : networkState}</span>
+              <span>{networkState === "online" ? t("network.onlineCount", { count: onlineFriendCount }) : networkState}</span>
             </div>
-            <button className="icon-button" onClick={() => setModal("settings")} aria-label="Settings"><Settings size={18} /></button>
+            <button className="icon-button" onClick={() => setModal("settings")} aria-label={t("common.settings")}><Settings size={18} /></button>
           </div>
         </div>
 
@@ -3455,23 +5055,23 @@ function App() {
             <span><strong>{active.nickname}</strong><small>{active.bio || "No profile yet"}</small></span>
             <ChevronDown size={17} />
           </button>
-          <button className="icon-button prominent" onClick={() => setModal("add")} aria-label="Add a friend"><UserPlus size={19} /></button>
+          <button className="icon-button prominent" onClick={() => setModal("add")} aria-label={t("identity.addFriend")}><UserPlus size={19} /></button>
           <AnimatePresence>
             {accountMenu && (
               <motion.div className="account-menu" initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
-                <p className="menu-label">Switch identity</p>
+                <p className="menu-label">{t("identity.switch")}</p>
                 {data.accounts.map((account) => (
                   <button key={account.id} className={account.id === active.id ? "account-option active" : "account-option"} onClick={() => setActiveId(account.id)}>
                     <Avatar profile={account} customImage={account.avatarImage} size="sm" /><span>{account.nickname}</span>{account.id === active.id && <Check size={15} />}
                   </button>
                 ))}
                 <div className="menu-divider" />
-                <button onClick={() => { setModal("edit-profile"); setAccountMenu(false); }}><Pencil size={16} /> Edit profile</button>
-                <button disabled={data.accounts.length >= 5} onClick={() => { setModal("account"); setAccountMenu(false); }}><Plus size={16} /> New identity <small>{data.accounts.length}/5</small></button>
+                <button onClick={() => { setModal("edit-profile"); setAccountMenu(false); }}><Pencil size={16} /> {t("identity.edit")}</button>
+                <button disabled={data.accounts.length >= 5} onClick={() => { setModal("account"); setAccountMenu(false); }}><Plus size={16} /> {t("identity.new")} <small>{data.accounts.length}/5</small></button>
                 <button disabled={totalUnread === 0} onClick={() => { markAllRead(); setAccountMenu(false); }}><CheckCheck size={16} /> Mark all as read {totalUnread > 0 && <small>{totalUnread}</small>}</button>
-                <button onClick={() => { setModal("settings"); setAccountMenu(false); }}><Settings size={16} /> Settings</button>
-                <button onClick={() => { setModal("about"); setAccountMenu(false); }}><Info size={16} /> How Chasy P works</button>
-                <button className="danger-text" onClick={() => { setModal("delete-account"); setAccountMenu(false); }}><Trash2 size={16} /> Delete this identity</button>
+                <button onClick={() => { setModal("settings"); setAccountMenu(false); }}><Settings size={16} /> {t("common.settings")}</button>
+                <button onClick={() => { setModal("about"); setAccountMenu(false); }}><Info size={16} /> {t("identity.about")}</button>
+                <button className="danger-text" onClick={() => { setModal("delete-account"); setAccountMenu(false); }}><Trash2 size={16} /> {t("identity.delete")}</button>
               </motion.div>
             )}
           </AnimatePresence>
@@ -3480,16 +5080,71 @@ function App() {
         <div className="sidebar-tools">
           <div className="search-box">
             <Search size={17} />
-            <input ref={searchInputRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search people or messages ( / )" />
-            {search && <button className="icon-button tiny" onClick={() => setSearch("")} aria-label="Clear search"><X size={14} /></button>}
+            <input ref={searchInputRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("friends.search")} />
+            {search && <button className="icon-button tiny" onClick={() => setSearch("")} aria-label={t("messages.clearSearch")}><X size={14} /></button>}
           </div>
           <div className="list-tabs">
-            <button className={section === "friends" ? "active" : ""} onClick={() => setSection("friends")}><MessageCircle size={16} /> Friends <span>{friends.length}</span></button>
-            <button className={section === "groups" ? "active" : ""} onClick={() => setSection("groups")}><Users size={16} /> Groups <span>{groups.length}</span></button>
+            <button className={section === "friends" ? "active" : ""} onClick={() => setSection("friends")}><MessageCircle size={16} /> {t("friends.tab")} <span>{friends.length}</span></button>
+            <button className={section === "groups" ? "active" : ""} onClick={() => setSection("groups")}><Users size={16} /> {t("groups.tab")} <span>{groups.length}</span></button>
+            <button className={section === "open" ? "active" : ""} onClick={() => setSection("open")}><Radio size={16} /> {t("oc.tab")} <span>{ocJoinedRooms.length}</span></button>
+            <button className={section === "square" ? "active" : ""} onClick={() => setSection("square")}><MessageSquare size={16} /> {t("square.tab")}</button>
           </div>
         </div>
 
-        <div className="conversation-list" aria-label={section === "friends" ? "Friend list" : "Group list"}>
+        <div
+          className="conversation-list"
+          aria-label={
+            section === "friends"
+              ? t("list.friends")
+              : section === "groups"
+                ? t("list.groups")
+                : section === "square"
+                  ? t("square.title")
+                  : t("list.openChat")
+          }
+        >
+          {section === "open" && (
+            <button className="new-group-button oc-new-room" onClick={() => setOcLobbyOpen(true)}>
+              <Plus size={17} /> Create or join a room
+            </button>
+          )}
+          {section === "open" && ocJoinedRooms.map((room) => {
+            const membership = activeOpenChat.membership[room.id];
+            const last = activeOpenChat.messages[room.id]?.at(-1);
+            const online = room.members.length;
+            return (
+              <button
+                key={room.id}
+                className={ocActiveRoomId === room.id ? "conversation-row active" : "conversation-row"}
+                onClick={() => {
+                  setOcActiveRoomId(room.id);
+                  setOcHint("");
+                  setMobileChat(true);
+                }}
+              >
+                <div className="group-avatar oc-room-avatar"><Radio size={17} /></div>
+                <span className="row-content">
+                  <span className="row-title">
+                    <strong>{room.name}</strong>
+                    <span className="row-meta">
+                      <time>{last ? formatListTime(last.sentAt) : ""}</time>
+                      <span className="oc-count-badge">{online}/{OPEN_CHAT_MAX_MEMBERS}</span>
+                    </span>
+                  </span>
+                  <span className="row-preview">
+                    {last
+                      ? `${last.kind === "system" ? "" : `${last.senderName}: `}${last.text}`
+                      : room.topic || t("oc.waitingPeople", { code: room.code })}
+                  </span>
+                  <span className="row-chips">
+                    {membership && room.members.find((m) => m.id === membership.memberId)?.role === "owner" && (
+                      <span className="oc-owner-chip"><Crown size={9} /> {t("common.owner")}</span>
+                    )}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
           {section === "friends" && filteredFriends.map((friend) => {
             const isOnline = onlinePeers.has(friend.peerId) && friend.relation === "active";
             const isAway = isOnline && peerHidden[friend.peerId] === true;
@@ -3499,14 +5154,14 @@ function App() {
             const hits = messageMatches[friend.id] ?? 0;
             const hasTimedOutRemoval = timedOutRemovalFriends.some((item) => item.id === friend.id);
             const preview = friend.relation === "blocked"
-              ? "Blocked · tap to restore"
+              ? t("friends.blockedByYou")
               : friend.relation === "blockedByThem"
-                ? "Connection paused by friend"
+                ? t("friends.blockedByThem")
                 : last
                   ? last.kind === "deletion-log"
-                    ? "Message deleted"
-                    : `${last.senderId === active.id ? "You: " : ""}${last.kind === "sticker" ? "Sticker" : last.text}`
-                  : friend.bio || (isActiveOnline ? "Online now" : isAway ? "Away (other tab)" : "Offline");
+                    ? t("friends.deletedMessage")
+                    : `${last.senderId === active.id ? t("friends.you") : ""}${last.kind === "sticker" ? t("friends.sticker") : last.text}`
+                  : friend.bio || (isActiveOnline ? t("friends.previewOnline") : isAway ? t("friends.previewAway") : "Offline");
             return (
               <button key={friend.id} className={selected === `friend:${friend.id}` ? "conversation-row active" : "conversation-row"} onClick={() => { setSelected(`friend:${friend.id}`); setMobileChat(true); }}>
                 <div className="avatar-status">
@@ -3526,10 +5181,10 @@ function App() {
                     }
                     title={
                       isActiveOnline
-                        ? "Online · active now"
+                        ? t("friends.onlineActive")
                         : isAway
-                          ? "Away · another page or app is open"
-                          : `Offline · last reached ${formatLastSeen(lastSeenOf(friend.id, friend.addedAt))}`
+                          ? t("friends.awayDetail")
+                          : t("friends.offlineLastReached", { time: formatLastSeen(lastSeenOf(friend.id, friend.addedAt)) })
                     }
                   >
                     {!isOnline && <WifiOff size={8} />}
@@ -3540,11 +5195,11 @@ function App() {
                   <span className="row-title"><strong>{friend.nickname}</strong><span className="row-meta"><time>{last ? formatListTime(last.sentAt) : ""}</time>{unread > 0 && <span className="unread-badge">{unread}</span>}</span></span>
                   <span className="row-preview">{preview}</span>
                   <span className="row-chips">
-                    {hasTimedOutRemoval && <span className="stale-chip"><Clock size={9} /> 30d+ offline</span>}
+                    {hasTimedOutRemoval && <span className="stale-chip"><Clock size={9} /> {t("friends.offlineChip")}</span>}
                     {query && hits > 0 && <span className="match-chip">{hits} message{hits === 1 ? "" : "s"} match</span>}
                   </span>
                 </span>
-                {last?.status === "queued" && <span className="queue-mark" title="Queued" />}
+                {last?.status === "queued" && <span className="queue-mark" title={t("friends.queued")} />}
               </button>
             );
           })}
@@ -3558,19 +5213,29 @@ function App() {
                 <div className="group-avatar"><Users size={18} /></div>
                 <span className="row-content">
                   <span className="row-title"><strong>{group.name}</strong><span className="row-meta"><time>{last ? formatListTime(last.sentAt) : ""}</time>{unread > 0 && <span className="unread-badge">{unread}</span>}</span></span>
-                  <span className="row-preview">{last ? (last.kind === "deletion-log" ? `${last.senderName} deleted a message` : `${last.senderId === active.id ? "You" : last.senderName}: ${last.kind === "sticker" ? "Sticker" : last.text}`) : `${countOnline}/${group.members.length} online`}</span>
+                  <span className="row-preview">{last ? (last.kind === "deletion-log" ? t("friends.lastDeletedMessage", { name: last.senderName }) : t("friends.previewLine", { name: last.senderId === active.id ? t("common.you") : last.senderName, text: last.kind === "sticker" ? t("friends.sticker") : last.text })) : t("groups.onlineCount", { count: countOnline, total: group.members.length })}</span>
                   {query && hits > 0 && <span className="match-chip">{hits} message{hits === 1 ? "" : "s"} match</span>}
                 </span>
                 {last?.status === "queued" && <span className="queue-mark" />}
               </button>
             );
           })}
+          {section === "open" && ocJoinedRooms.length === 0 && (
+            <div className="empty-list">
+              <Radio size={24} />
+              <strong>{t("oc.noRooms")}</strong>
+              <p>{t("oc.noRoomsBody")}</p>
+              <button className="text-button" onClick={() => setOcLobbyOpen(true)}>
+                <Plus size={15} /> Create or join a room
+              </button>
+            </div>
+          )}
           {((section === "friends" && filteredFriends.length === 0) || (section === "groups" && filteredGroups.length === 0)) && (
             <div className="empty-list">
               {section === "friends" ? <UserPlus size={24} /> : <Users size={24} />}
-              <strong>{query ? "Nothing found" : section === "friends" ? "Your list starts here" : "No groups yet"}</strong>
-              <p>{query ? "Try another search." : section === "friends" ? "Exchange a temporary number to add someone." : "Create a group from people who are already friends."}</p>
-              {!query && <button className="text-button" onClick={() => setModal(section === "friends" ? "add" : "group")}><Plus size={15} /> {section === "friends" ? "Add a friend" : "Create a group"}</button>}
+              <strong>{query ? t("friends.nothingFound") : section === "friends" ? t("friends.empty.title") : t("groups.empty.title")}</strong>
+              <p>{query ? t("friends.tryAnother") : section === "friends" ? t("friends.empty.body") : t("groups.empty.body")}</p>
+              {!query && <button className="text-button" onClick={() => setModal(section === "friends" ? "add" : "group")}><Plus size={15} /> {section === "friends" ? t("identity.addFriend") : t("groups.create")}</button>}
             </div>
           )}
         </div>
@@ -3584,39 +5249,183 @@ function App() {
               onClick={() => setModal("timed-out-deletions")}
             >
               <Clock size={15} />
-              <span><strong>{timedOutRemovalFriends.length} deletion request{timedOutRemovalFriends.length === 1 ? "" : "s"} timed out</strong><small>Friend remained offline for 1 month · Tap to finalize</small></span>
+              <span><strong>{timedOutRemovalFriends.length} deletion request{timedOutRemovalFriends.length === 1 ? "" : "s"} timed out</strong><small>{t("delete.stripBody")}</small></span>
               <ChevronDown size={15} className="strip-arrow" />
             </motion.button>
           )}
         </AnimatePresence>
-        <button className="new-group-button" onClick={() => setModal("group")}><Plus size={17} /> New group</button>
+        {section !== "square" && (
+          <button
+            className="new-group-button"
+            onClick={() => (section === "open" ? setOcLobbyOpen(true) : setModal("group"))}
+          >
+            <Plus size={17} /> {section === "open" ? t("oc.newRoomButton") : t("groups.new")}
+          </button>
+        )}
       </aside>
 
       <section className={`chat-pane ${mobileChat ? "mobile-visible" : ""}`}>
-        {!selectedFriend && !selectedGroup ? (
+        {section === "square" ? (
+          <SquarePanel
+            posts={squarePosts}
+            handle={squareHandleLabel}
+            configured={squareConfigured}
+            busy={squareBusy}
+            error={squareError}
+            mySenderHash={squareSenderHash}
+            onRefresh={squareRefresh}
+            onPost={(body) => void squareSend(body, "post", null)}
+            onReply={(parent, body) => void squareSend(body, "reply", parent)}
+            onOpenSettings={() => setModal("settings")}
+            locale={locale}
+          />
+        ) : section === "open" ? (
+          ocRoom ? (
+            <>
+              <header className="chat-header">
+                <button
+                  className="icon-button mobile-back"
+                  onClick={ocBackToRooms}
+                  aria-label={t("oc.backToRooms")}
+                >
+                  <ArrowLeft size={20} />
+                </button>
+                <div className="group-avatar header-group"><Radio size={18} /></div>
+                <div className="chat-heading">
+                  <h1>{ocRoom.name}</h1>
+                  <p className={ocRoom.members.length > 0 ? "online-copy" : ""}>
+                    <Wifi size={12} /> {ocRoom.members.length}/{OPEN_CHAT_MAX_MEMBERS} members ·{" "}
+                    {adminCount(ocRoom)}/{OPEN_CHAT_MAX_ADMINS} admins · code {ocRoom.code}
+                  </p>
+                </div>
+                <button className="icon-button" onClick={() => setOcRulesOpen(true)} aria-label={t("oc.rules")}><ScrollText size={18} /></button>
+                <button className="icon-button" onClick={() => setOcMembersOpen(true)} aria-label={t("common.members")}><Users size={19} /></button>
+                <button className="icon-button" onClick={() => setOcSettingsOpen(true)} aria-label={t("oc.roomSettings")}><Settings size={19} /></button>
+              </header>
+
+              {ocRoom.topic && <p className="oc-topic-strip">{ocRoom.topic}</p>}
+              {ocRoom.rules && (
+                <button className="oc-rules-strip" onClick={() => setOcRulesOpen(true)}>
+                  <ScrollText size={12} /> Room rules apply — tap to read
+                </button>
+              )}
+              {ocHint && <p className="oc-hint-strip">{ocHint}</p>}
+
+              <div className="message-scroll oc-feed" ref={ocFeedRef}>
+                {ocRoom.members.length === 0 && (
+                  <div className="conversation-intro">
+                    <div className="group-avatar intro-group"><Radio size={26} /></div>
+                    <h2>{t("oc.connectingHost")}</h2>
+                    <p>
+                      Waiting for the room host. Open Chat rooms live only while at least one
+                      participant has Chasy P open.
+                    </p>
+                    <button className="secondary-button" onClick={ocBackToRooms}>
+                      Back to rooms
+                    </button>
+                  </div>
+                )}
+                {ocMessages.map((message, index) => {
+                  const previous = ocMessages[index - 1];
+                  const showDate =
+                    !previous ||
+                    new Date(previous.sentAt).toDateString() !== new Date(message.sentAt).toDateString();
+                  if (message.kind === "system") {
+                    return (
+                      <div key={message.id}>
+                        {showDate && <div className="date-divider"><span>{formatDateDivider(message.sentAt)}</span></div>}
+                        <div className="oc-system-notice"><Info size={12} /> {message.text}</div>
+                      </div>
+                    );
+                  }
+                  const mine = message.seatId === ocMySeatId;
+                  const role = ocRoom.members.find((member) => member.id === message.seatId)?.role;
+                  return (
+                    <div key={message.id}>
+                      {showDate && <div className="date-divider"><span>{formatDateDivider(message.sentAt)}</span></div>}
+                      <div className={`oc-message ${mine ? "mine" : ""}`}>
+                        <div className={`oc-message-head ${role ?? "member"}`}>
+                          {message.senderName}
+                          {role === "owner" && <span className="oc-role-tag owner"><Crown size={9} /> {t("common.owner")}</span>}
+                          {role === "admin" && <span className="oc-role-tag admin"><Shield size={9} /> {t("common.admin")}</span>}
+                          {mine && <span className="oc-role-tag you">{t("common.you")}</span>}
+                          <time>{formatTime(message.sentAt)}</time>
+                        </div>
+                        <p className="oc-message-body">{message.text}</p>
+                      </div>
+                    </div>
+                  );
+                })}
+                <div />
+              </div>
+
+              <form
+                className="composer"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  ocSendMessage(ocComposerText);
+                }}
+              >
+                <div className="composer-field">
+                  <input
+                    value={ocComposerText}
+                    onChange={(event) => setOcComposerText(event.target.value.slice(0, MSG_LIMIT_LONG))}
+                    placeholder={t("oc.messageAs", { name: myHandleLabel })}
+                    aria-label={t("messages.openChatLabel")}
+                  />
+                  <span className={ocComposerText.length >= MSG_LIMIT_LONG ? "at-limit" : ""}>
+                    {ocComposerText.length}/{MSG_LIMIT_LONG}
+                  </span>
+                </div>
+                <button
+                  className="send-button"
+                  disabled={!ocComposerText.trim()}
+                  aria-label={t("oc.send")}
+                >
+                  <Send size={18} />
+                </button>
+              </form>
+            </>
+          ) : (
+            <div className="empty-conversation">
+              <motion.div className="empty-signal" animate={{ scale: [1, 1.04, 1] }} transition={{ duration: 3.8, repeat: Infinity }}>
+                <Radio size={37} />
+              </motion.div>
+              <p className="overline">{t("oc.title")}</p>
+              <h2>{t("oc.emptyTitle")}</h2>
+              <p>
+                Anyone with a room code can join. Everyone appears as “User: N”, and Owners can
+                appoint up to {OPEN_CHAT_MAX_ADMINS} administrators per room.
+              </p>
+              <button className="secondary-button desktop-empty-action" onClick={() => setOcLobbyOpen(true)}>
+                <Plus size={17} /> Create or join a room
+              </button>
+            </div>
+          )
+        ) : !selectedFriend && !selectedGroup ? (
           <div className="empty-conversation">
             <motion.div className="empty-signal" animate={{ scale: [1, 1.04, 1] }} transition={{ duration: 3.8, repeat: Infinity }}><MessageCircle size={37} /></motion.div>
-            <p className="overline">Your private space</p>
-            <h2>Choose a conversation.</h2>
-            <p>Messages are saved only on this device. Direct chats keep {DIRECT_LIMIT} entries, groups keep members × {GROUP_PER_MEMBER}. Drafts save automatically.</p>
-            <button className="secondary-button desktop-empty-action" onClick={() => setModal("add")}><UserPlus size={17} /> Add someone</button>
-            <p className="shortcut-hint">Press <kbd>/</kbd> or <kbd>⌘K</kbd> to search · <kbd>Esc</kbd> closes panels</p>
+            <p className="overline">{t("messages.yourSpace")}</p>
+            <h2>{t("messages.choose")}</h2>
+            <p>{t("about.retention.line", { direct: DIRECT_LIMIT, perMember: GROUP_PER_MEMBER })}</p>
+            <button className="secondary-button desktop-empty-action" onClick={() => setModal("add")}><UserPlus size={17} /> {t("messages.addSomeone")}</button>
+            <p className="shortcut-hint">{t("messages.shortcutHint")}</p>
           </div>
         ) : (
           <>
             {selectionMode ? (
               <header className="chat-header selection-header">
-                <button className="icon-button" onClick={() => { setSelectionMode(false); setCheckedMessages([]); }} aria-label="Cancel selection"><X size={20} /></button>
+                <button className="icon-button" onClick={() => { setSelectionMode(false); setCheckedMessages([]); }} aria-label={t("messages.cancelSelection")}><X size={20} /></button>
                 <div className="chat-heading">
                   <h1>{checkedMessages.length} selected</h1>
-                  <p>Your own messages leave a deletion log for the other side.</p>
+                  <p>{t("messages.selectionHint")}</p>
                 </div>
-                <button className="text-button" onClick={() => setCheckedMessages(messages.map((message) => message.id))}>All</button>
-                <button className="icon-button danger-icon" disabled={!checkedMessages.length} onClick={deleteCheckedMessages} aria-label="Delete selected"><Trash2 size={19} /></button>
+                <button className="text-button" onClick={() => setCheckedMessages(messages.map((message) => message.id))}>{t("messages.selectAll")}</button>
+                <button className="icon-button danger-icon" disabled={!checkedMessages.length} onClick={deleteCheckedMessages} aria-label={t("messages.deleteSelected")}><Trash2 size={19} /></button>
               </header>
             ) : (
               <header className="chat-header">
-                <button className="icon-button mobile-back" onClick={() => setMobileChat(false)} aria-label="Back to list"><ArrowLeft size={20} /></button>
+                <button className="icon-button mobile-back" onClick={() => setMobileChat(false)} aria-label={t("messages.backToList")}><ArrowLeft size={20} /></button>
                 {conversationProfile && (selectedFriend ? (
                   <Avatar
                     profile={conversationProfile}
@@ -3647,9 +5456,9 @@ function App() {
                         "Connection paused"
                       ) : peerOnline ? (
                         peerIsAway ? (
-                          <><EyeOff size={12} /> Away · in another tab or page</>
+                          <><EyeOff size={12} /> {t("friends.away")}</>
                         ) : (
-                          <><Wifi size={12} /> Online · active now</>
+                          <><Wifi size={12} /> {t("friends.onlineActive")}</>
                         )
                       ) : (
                         <><WifiOff size={12} /> Last seen {formatLastSeen(lastSeenOf(selectedFriend.id, selectedFriend.addedAt))} · messages will queue</>
@@ -3659,8 +5468,8 @@ function App() {
                     <p>{groupOnlineCount} of {selectedGroup?.members.length} online</p>
                   )}
                 </div>
-                <button className="icon-button" disabled={!messages.length} onClick={() => setSelectionMode(true)} aria-label="Select messages"><ListChecks size={19} /></button>
-                <button className="icon-button" onClick={() => setModal(selectedFriend ? "friend-actions" : "group-info")} aria-label="Conversation options"><Ellipsis size={21} /></button>
+                <button className="icon-button" disabled={!messages.length} onClick={() => setSelectionMode(true)} aria-label={t("groups.selectMessages")}><ListChecks size={19} /></button>
+                <button className="icon-button" onClick={() => setModal(selectedFriend ? "friend-actions" : "group-info")} aria-label={t("messages.options")}><Ellipsis size={21} /></button>
               </header>
             )}
 
@@ -3678,8 +5487,8 @@ function App() {
                     <div className="group-avatar intro-group"><Users size={26} /></div>
                   ))}
                   <h2>{conversationName}</h2>
-                  <p>{selectedFriend ? selectedFriend.bio || "This is the beginning of your direct conversation." : `${selectedGroup?.members.length} people share this local-first group.`}</p>
-                  <span><LockKeyhole size={13} /> Messages travel over an encrypted WebRTC data channel.</span>
+                  <p>{selectedFriend ? selectedFriend.bio || "This is the beginning of your direct conversation." : t("messages.introGroupCount", { count: selectedGroup?.members.length ?? 0 })}</p>
+                  <span><LockKeyhole size={13} /> {t("messages.encrypted")}</span>
                 </div>
               )}
 
@@ -3708,7 +5517,7 @@ function App() {
                         <span>{mine ? "You" : message.senderName} deleted a message</span>
                         <time>{formatTime(message.sentAt)}</time>
                         {!selectionMode && (
-                          <button className="log-remove" onClick={(event) => { event.stopPropagation(); deleteSingleMessage(message); }} aria-label="Remove this deletion log"><X size={11} /></button>
+                          <button className="log-remove" onClick={(event) => { event.stopPropagation(); deleteSingleMessage(message); }} aria-label={t("messages.removeLog")}><X size={11} /></button>
                         )}
                       </motion.div>
                     </div>
@@ -3730,7 +5539,7 @@ function App() {
                       <div
                         className={message.kind === "sticker" ? "message-bubble sticker" : "message-bubble"}
                         onDoubleClick={() => !selectionMode && handleCopy(message.text, "Message copied")}
-                        title={selectionMode ? undefined : "Double-click to copy"}
+                        title={selectionMode ? undefined : t("messages.doubleClickCopy")}
                       >
                         {showSender && <small className="sender-name">{message.senderName}</small>}
                         {message.kind === "text" ? (
@@ -3740,10 +5549,10 @@ function App() {
                         )}
                         <small className="message-meta">
                           {formatTime(message.sentAt)}
-                          {mine && message.status === "queued" && <><span>·</span><WifiOff size={10} /> queued</>}
-                          {readByThem && <CheckCheck size={11} aria-label="Read" />}
+                          {mine && message.status === "queued" && <><span>·</span><WifiOff size={10} /> {t("messages.queued")}</>}
+                          {readByThem && <CheckCheck size={11} aria-label={t("messages.read")} />}
                           {!selectionMode && (
-                            <button className="copy-msg-btn" onClick={(event) => { event.stopPropagation(); handleCopy(message.text, "Message copied"); }} aria-label="Copy message"><Copy size={10} /></button>
+                            <button className="copy-msg-btn" onClick={(event) => { event.stopPropagation(); handleCopy(message.text, t("toast.messageCopied")); }} aria-label={t("messages.copy")}><Copy size={10} /></button>
                           )}
                         </small>
                       </div>
@@ -3762,7 +5571,7 @@ function App() {
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: 10 }}
                   onClick={() => { setAtBottom(true); messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }}
-                  aria-label="Jump to latest"
+                  aria-label={t("messages.jumpLatest")}
                 >
                   <ArrowDown size={17} />
                   {(unreadCounts[selectedChatId] ?? 0) > 0 && <span className="scroll-bottom-count">{unreadCounts[selectedChatId]}</span>}
@@ -3780,17 +5589,17 @@ function App() {
                   />
                 )}
               </AnimatePresence>
-              <button type="button" className="icon-button composer-icon" onClick={() => setShowEmoji((open) => !open)} aria-label="Open emoji picker"><Smile size={21} /></button>
+              <button type="button" className="icon-button composer-icon" onClick={() => setShowEmoji((open) => !open)} aria-label={t("emoji.open")}><Smile size={21} /></button>
               <div className="composer-field">
                 <input
                   value={messageText}
                   onChange={(event) => { updateDraft(event.target.value.slice(0, messageLimit)); sendTypingSignal(); }}
-                  placeholder={composerLocked ? "This connection is paused" : selectedFriend && !peerOnline ? "Type now, send when both are online" : "Write a message"}
+                  placeholder={composerLocked ? t("messages.composerLocked") : selectedFriend && !peerOnline ? t("messages.composerQueued") : t("messages.composer")}
                   disabled={composerLocked}
                 />
                 <span className={messageText.length >= messageLimit ? "at-limit" : ""}>{messageText.length}/{messageLimit}</span>
               </div>
-              <button className="send-button" disabled={!messageText.trim() || composerLocked} aria-label="Send message"><Send size={18} /></button>
+              <button className="send-button" disabled={!messageText.trim() || composerLocked} aria-label={t("oc.send")}><Send size={18} /></button>
             </form>
           </>
         )}
@@ -3832,12 +5641,30 @@ function App() {
             friendCount={friends.length}
             connectedCount={onlineFriendCount}
             networkState={networkState}
-            onNotifyNow={() => { setNotifyTick((n) => n + 1); notify("Checking for former friends now…"); }}
+            onNotifyNow={() => { setNotifyTick((n) => n + 1); notify(t("toast.checkingFriends")); }}
             onClose={() => setModal(null)}
             onExport={exportData}
             onImport={() => setModal("import")}
             onTransfer={() => setModal("transfer-send")}
             onEraseDevice={() => setModal("erase-device")}
+            onShowTerms={() => setTermsReview(true)}
+            locale={locale}
+            onLocale={setLocale}
+            termsAccepted={termsSatisfied}
+            square={squareState}
+            onSquareConfig={(config) => {
+              squareMutate((state) => {
+                state.config = config;
+              });
+              setSquareError("");
+            }}
+            onSquareNickname={(nickname) => {
+              squareMutate((state) => {
+                if (!isValidNickname(nickname)) return;
+                const tag = state.handle?.tag ?? String(nextTag(nickname, [])).slice(0, 4);
+                state.handle = { nickname, tag };
+              });
+            }}
           />
         )}
         {modal === "timed-out-deletions" && (
@@ -3865,61 +5692,61 @@ function App() {
           <Modal onClose={() => setModal(null)} className="small-modal" labelledBy="modal-title">
             <div className="danger-symbol"><Trash2 size={22} /></div>
             <h2 id="modal-title">Delete {active.nickname}?</h2>
-            <p className="modal-copy">This permanently removes this identity, its local messages, and groups. Other identities on this device stay intact. Friends are told when they next connect — keep this tab open until then if you can.</p>
-            <div className="modal-actions vertical-mobile"><button className="secondary-button" onClick={() => setModal(null)}>Cancel</button><button className="danger-button" onClick={deleteActiveAccount}>Delete identity</button></div>
+            <p className="modal-copy">{t("identity.deleteBody")}</p>
+            <div className="modal-actions vertical-mobile"><button className="secondary-button" onClick={() => setModal(null)}>{t("common.cancel")}</button><button className="danger-button" onClick={deleteActiveAccount}>{t("identity.delete")}</button></div>
           </Modal>
         )}
         {modal === "erase-device" && (
           <Modal onClose={() => setModal(null)} className="small-modal" labelledBy="modal-title">
             <div className="danger-symbol"><Eraser size={22} /></div>
-            <h2 id="modal-title">Erase everything here?</h2>
-            <p className="modal-copy">Every identity, friend, group, message, and draft stored in this browser will be removed. Friends keep their own copies. This cannot be undone — export a backup first if you are unsure.</p>
-            <div className="modal-actions vertical-mobile"><button className="secondary-button" onClick={() => setModal(null)}>Cancel</button><button className="danger-button" onClick={eraseDevice}>Erase this device</button></div>
+            <h2 id="modal-title">{t("delete.eraseTitle")}</h2>
+            <p className="modal-copy">{t("delete.eraseBody")}</p>
+            <div className="modal-actions vertical-mobile"><button className="secondary-button" onClick={() => setModal(null)}>{t("common.cancel")}</button><button className="danger-button" onClick={eraseDevice}>{t("delete.erase")}</button></div>
           </Modal>
         )}
         {modal === "clear-history" && (
           <Modal onClose={() => setModal(null)} className="small-modal" labelledBy="modal-title">
             <div className="danger-symbol warning-symbol"><Eraser size={22} /></div>
-            <h2 id="modal-title">Delete your history here?</h2>
-            <p className="modal-copy">Every entry in <strong>{conversationName}</strong> disappears from this device. Messages you sent become “deleted a message” logs on the other side; their own messages are untouched.</p>
-            <div className="modal-actions vertical-mobile"><button className="secondary-button" onClick={() => setModal(null)}>Cancel</button><button className="danger-button" onClick={clearMyHistory}>Delete my history</button></div>
+            <h2 id="modal-title">{t("delete.clearTitle")}</h2>
+            <p className="modal-copy">{t("delete.clearBody")}</p>
+            <div className="modal-actions vertical-mobile"><button className="secondary-button" onClick={() => setModal(null)}>{t("common.cancel")}</button><button className="danger-button" onClick={clearMyHistory}>{t("groups.clearHistory")}</button></div>
           </Modal>
         )}
         {modal === "purge-request" && (
           <Modal onClose={() => setModal(null)} className="small-modal" labelledBy="modal-title">
             <div className="danger-symbol warning-symbol"><AlertTriangle size={22} /></div>
-            <h2 id="modal-title">Erase all conversation data?</h2>
+            <h2 id="modal-title">{t("delete.purgeTitle")}</h2>
             <p className="modal-copy">This asks {conversationName} to erase the whole conversation — messages and deletion logs — on both devices at once. It only happens if they agree.</p>
-            <div className="modal-actions vertical-mobile"><button className="secondary-button" onClick={() => setModal(null)}>Cancel</button><button className="danger-button" onClick={requestPurge}>Send erase request</button></div>
+            <div className="modal-actions vertical-mobile"><button className="secondary-button" onClick={() => setModal(null)}>{t("common.cancel")}</button><button className="danger-button" onClick={requestPurge}>{t("delete.purgeSend")}</button></div>
           </Modal>
         )}
         {modal === "friend-actions" && selectedFriend && (
           <Modal onClose={() => setModal(null)} className="medium-modal" labelledBy="modal-title">
-            <ModalHeader title={selectedFriend.nickname} subtitle={selectedFriend.bio || "Direct connection"} onClose={() => setModal(null)} />
+            <ModalHeader title={selectedFriend.nickname} subtitle={selectedFriend.bio || t("friends.directConnection")} onClose={() => setModal(null)} />
             <div className="seen-strip">
               <span className={peerOnline ? (peerIsAway ? "dot away" : "dot live") : "dot"} />
               {peerOnline
-                ? (peerIsAway ? "Connected · another page or app open" : "Connected and active right now")
+                ? (peerIsAway ? t("friends.connectedAway") : t("friends.connectedActive"))
                 : `Last reached ${formatLastSeen(lastSeenOf(selectedFriend.id, selectedFriend.addedAt))}`}
               {timedOutRemovalFriends.some((item) => item.id === selectedFriend.id) && <em>· 30+ days offline since request</em>}
             </div>
             <div className="action-list">
               {selectedFriend.deleteRequest?.direction === "in" && (
-                <button onClick={() => { setIncomingDelete({ friendId: selectedFriend.id, requestId: selectedFriend.deleteRequest!.id }); setModal(null); }}><AlertTriangle size={18} /><span><strong>Review delete request</strong><small>Your friend is waiting for your decision.</small></span></button>
+                <button onClick={() => { setIncomingDelete({ friendId: selectedFriend.id, requestId: selectedFriend.deleteRequest!.id }); setModal(null); }}><AlertTriangle size={18} /><span><strong>{t("actions.reviewDelete")}</strong><small>{t("actions.reviewDeleteHint")}</small></span></button>
               )}
-              <button disabled={!messages.length} onClick={() => { setModal(null); setSelectionMode(true); }}><ListChecks size={18} /><span><strong>Select messages</strong><small>Pick individual entries to delete.</small></span></button>
-              <button disabled={!messages.length} onClick={() => { exportConversation(); setModal(null); }}><Download size={18} /><span><strong>Export conversation</strong><small>Save this chat as a text file.</small></span></button>
-              <button disabled={!messages.length} onClick={() => setModal("clear-history")}><Eraser size={18} /><span><strong>Delete my history</strong><small>Clears this device and sends deletion logs.</small></span></button>
-              <button disabled={!peerOnline} onClick={() => setModal("purge-request")}><Database size={18} /><span><strong>Erase for both</strong><small>{peerOnline ? "Needs your friend's agreement." : "Both people must be online."}</small></span></button>
+              <button disabled={!messages.length} onClick={() => { setModal(null); setSelectionMode(true); }}><ListChecks size={18} /><span><strong>{t("groups.selectMessages")}</strong><small>{t("actions.selectMessagesHint")}</small></span></button>
+              <button disabled={!messages.length} onClick={() => { exportConversation(); setModal(null); }}><Download size={18} /><span><strong>{t("groups.export")}</strong><small>{t("groups.exportHint")}</small></span></button>
+              <button disabled={!messages.length} onClick={() => setModal("clear-history")}><Eraser size={18} /><span><strong>{t("groups.clearHistory")}</strong><small>{t("groups.clearHistoryHint")}</small></span></button>
+              <button disabled={!peerOnline} onClick={() => setModal("purge-request")}><Database size={18} /><span><strong>{t("actions.eraseBoth")}</strong><small>{peerOnline ? t("actions.needsAgreement") : t("actions.eraseBothOffline")}</small></span></button>
               <div className="menu-divider" />
               {selectedFriend.relation === "blocked" ? (
-                <button onClick={unblockFriend}><Shield size={18} /><span><strong>Restore connection</strong><small>No new connection number is needed.</small></span></button>
+                <button onClick={unblockFriend}><Shield size={18} /><span><strong>{t("actions.restore")}</strong><small>{t("actions.restoreHint")}</small></span></button>
               ) : (
-                <button onClick={blockFriend}><ShieldOff size={18} /><span><strong>Block</strong><small>Unilaterally pause this connection.</small></span></button>
+                <button onClick={blockFriend}><ShieldOff size={18} /><span><strong>{t("actions.block")}</strong><small>{t("actions.blockHint")}</small></span></button>
               )}
-              <button className="danger-text" onClick={requestDeleteFriend} disabled={selectedFriend.relation !== "active" || !!selectedFriend.deleteRequest}><Trash2 size={18} /><span><strong>{selectedFriend.deleteRequest?.direction === "out" ? "Delete request pending" : "Delete permanently"}</strong><small>Requires approval from both people.</small></span></button>
+              <button className="danger-text" onClick={requestDeleteFriend} disabled={selectedFriend.relation !== "active" || !!selectedFriend.deleteRequest}><Trash2 size={18} /><span><strong>{selectedFriend.deleteRequest?.direction === "out" ? t("actions.deleteFriendPending") : t("actions.deleteFriend")}</strong><small>{t("messages.requiresBothOnline")}</small></span></button>
               {timedOutRemovalFriends.some((item) => item.id === selectedFriend.id) && (
-                <button className="danger-text" onClick={() => { finalizeTimedOutRemoval(selectedFriend); setModal(null); }}><UserX size={18} /><span><strong>Finalize deletion (offline 30+ days)</strong><small>Friend remained offline for 1 month since request — no consent needed.</small></span></button>
+                <button className="danger-text" onClick={() => { finalizeTimedOutRemoval(selectedFriend); setModal(null); }}><UserX size={18} /><span><strong>{t("actions.finalizeDelete")}</strong><small>{t("actions.finalizeDeleteHint")}</small></span></button>
               )}
             </div>
           </Modal>
@@ -3943,49 +5770,95 @@ function App() {
         )}
         {modal === "import" && (
           <Modal onClose={() => setModal(null)} className="medium-modal" labelledBy="modal-title">
-            <ModalHeader title="Import backup" subtitle="Restore a previously exported JSON file. This replaces current local data." onClose={() => setModal(null)} />
+            <ModalHeader title={t("settings.import")} subtitle={t("import.subtitle")} onClose={() => setModal(null)} />
             <div className="import-area">
-              <button className="secondary-button wide" onClick={() => fileInputRef.current?.click()}><FileUp size={16} /> Choose JSON file</button>
-              <p className="small-label centered-label">Or paste JSON</p>
+              <button className="secondary-button wide" onClick={() => fileInputRef.current?.click()}><FileUp size={16} /> {t("import.chooseFile")}</button>
+              <p className="small-label centered-label">{t("import.paste")}</p>
               <textarea className="import-textarea" value={importText} onChange={(event) => setImportText(event.target.value)} placeholder='{"version":1,"accounts":[...]}' rows={6} />
-              <button className="primary-button wide" disabled={!importText.trim()} onClick={() => applyImport(importText)}>Import from text</button>
+              <button className="primary-button wide" disabled={!importText.trim()} onClick={() => applyImport(importText)}>{t("import.fromText")}</button>
             </div>
           </Modal>
         )}
+        {ocAvailable && ocLobbyOpen && (
+          <OpenChatLobby
+            onClose={() => setOcLobbyOpen(false)}
+            onCreate={ocCreateRoom}
+            onJoin={ocJoinRoom}
+            joinedRooms={ocJoinedRooms}
+            onOpenRoom={(roomId) => {
+              setOcActiveRoomId(roomId);
+              setOcLobbyOpen(false);
+              setMobileChat(true);
+            }}
+            busy={ocBusy}
+          />
+        )}
+        {ocAvailable && ocSettingsOpen && ocRoom && (
+          <OpenChatSettingsDialog
+            room={ocRoom}
+            myMember={ocMyMember}
+            onClose={() => setOcSettingsOpen(false)}
+            onSave={ocUpdateSettings}
+            onCopy={handleCopy}
+            onLeave={ocLeaveRoom}
+            onDelete={ocDeleteRoom}
+            onRename={ocRenameSelf}
+          />
+        )}
+        {ocAvailable && ocMembersOpen && ocRoom && (
+          <OpenChatMembersDialog
+            room={ocRoom}
+            myMember={ocMyMember}
+            onClose={() => setOcMembersOpen(false)}
+            onPromote={ocPromote}
+            onDemote={ocDemote}
+            onKick={ocKick}
+          />
+        )}
+        {ocAvailable && ocRulesOpen && ocRoom && (
+          <OpenChatRulesDialog room={ocRoom} onClose={() => setOcRulesOpen(false)} />
+        )}
+        {ocAvailable && termsReview && (
+          <TermsDialog
+            mode={termsNeedsUpdate ? "update" : "onboarding"}
+            onAccept={handleAcceptTerms}
+            onClose={() => setTermsReview(false)}
+          />
+        )}
         {modal === "about" && (
           <Modal onClose={() => setModal(null)} className="medium-modal" labelledBy="modal-title">
-            <ModalHeader title="How Chasy P works" subtitle="Local-first by design, with a few honest tradeoffs." onClose={() => setModal(null)} />
+            <ModalHeader title={t("identity.about")} subtitle={t("about.subtitle")} onClose={() => setModal(null)} />
             <div className="about-list">
-              <div><LockKeyhole size={18} /><span><strong>No application database</strong><p>Profiles, friends, groups, and recent messages are kept in local storage on this device only.</p></span></div>
-              <div><Radio size={18} /><span><strong>Relayed group traffic</strong><p>Group members who are not friends still reach each other: messages hop through any member who can carry them, up to {MAX_HOPS} hops, and are re-sent automatically when someone returns online.</p></span></div>
-              <div><ImageIcon size={18} /><span><strong>Ephemeral icon images</strong><p>Custom 1:1 image icons (max 20 KB) are transmitted peer-to-peer and displayed only while the sender is online. When they go offline, the image disappears.</p></span></div>
-              <div><Ban size={18} /><span><strong>Deletion logs</strong><p>Deleting your own message leaves a small “deleted a message” marker for the other person, which they can remove.</p></span></div>
-              <div><Database size={18} /><span><strong>Retention</strong><p>Direct chats keep {DIRECT_LIMIT} entries; groups keep members × {GROUP_PER_MEMBER}. Deletion logs count too, and anything past 30 days is dropped.</p></span></div>
-              <div><WifiOff size={18} /><span><strong>No server-side offline inbox</strong><p>Nothing waits on a server. Your browser queues outgoing messages, deletion notices, and group relays, then delivers them when both sides are online.</p></span></div>
-              <div><BellRing size={18} /><span><strong>Deleted identities</strong><p>Each deleted identity leaves a note on this device. Every time you open Chasy P it looks for those people, and when one is reachable it tells them the account is gone. They remove it from their list and confirm, which clears the note.</p></span></div>
-              <div><Clock size={18} /><span><strong>Deletion requests for offline friends</strong><p>If you submit a friend removal request and that friend remains offline without connecting for 1 month (30 days), you can finalize removal unilaterally.</p></span></div>
-              <div><AlertTriangle size={18} /><span><strong>No guaranteed availability</strong><p>Chasy P is provided as-is. The app and the public signalling service it relies on may be suspended, changed, or discontinued at any time without prior notice.</p></span></div>
+              <div><LockKeyhole size={18} /><span><strong>{t("about.noDatabase.title")}</strong><p>{t("about.noDatabase.body")}</p></span></div>
+              <div><Radio size={18} /><span><strong>{t("about.relay.title")}</strong><p>{t("about.relay.body")}</p></span></div>
+              <div><ImageIcon size={18} /><span><strong>{t("about.avatars.title")}</strong><p>{t("about.avatars.body")}</p></span></div>
+              <div><Ban size={18} /><span><strong>{t("about.logs.title")}</strong><p>{t("about.logs.body")}</p></span></div>
+              <div><Database size={18} /><span><strong>{t("about.retention.title")}</strong><p>{t("about.retention.line", { direct: DIRECT_LIMIT, perMember: GROUP_PER_MEMBER })}</p></span></div>
+              <div><WifiOff size={18} /><span><strong>{t("about.inbox.title")}</strong><p>{t("about.inbox.body")}</p></span></div>
+              <div><BellRing size={18} /><span><strong>{t("about.identity.title")}</strong><p>{t("about.identity.body")}</p></span></div>
+              <div><Clock size={18} /><span><strong>{t("delete.timedOutTitle")}</strong><p>{t("delete.timedOutSubtitle")}</p></span></div>
+              <div><AlertTriangle size={18} /><span><strong>{t("about.availability.title")}</strong><p>{t("about.availability.body")}</p></span></div>
             </div>
             <div className="about-actions">
-              <button className="secondary-button" onClick={exportData}><Download size={16} /> Export backup</button>
-              <button className="secondary-button" onClick={() => setModal("import")}><FileUp size={16} /> Import backup</button>
+              <button className="secondary-button" onClick={exportData}><Download size={16} /> {t("settings.export")}</button>
+              <button className="secondary-button" onClick={() => setModal("import")}><FileUp size={16} /> {t("settings.import")}</button>
             </div>
           </Modal>
         )}
         {incomingDelete && (
           <Modal onClose={() => setIncomingDelete(null)} className="small-modal" labelledBy="delete-request-title">
             <div className="danger-symbol warning-symbol"><AlertTriangle size={22} /></div>
-            <h2 id="delete-request-title">Permanently delete this connection?</h2>
-            <p className="modal-copy">{friends.find((friend) => friend.id === incomingDelete.friendId)?.nickname ?? "Your friend"} requested mutual deletion. If you agree, both sides must exchange a new connection number to become friends again.</p>
-            <div className="modal-actions vertical-mobile"><button className="secondary-button" onClick={() => answerDeleteRequest(false)}>Keep connection</button><button className="danger-button" onClick={() => answerDeleteRequest(true)}>Agree and delete</button></div>
+            <h2 id="delete-request-title">{t("delete.requestTitle")}</h2>
+            <p className="modal-copy">{friends.find((friend) => friend.id === incomingDelete.friendId)?.nickname ?? t("friends.friendFallback")} requested mutual deletion. If you agree, both sides must exchange a new connection number to become friends again.</p>
+            <div className="modal-actions vertical-mobile"><button className="secondary-button" onClick={() => answerDeleteRequest(false)}>{t("delete.keep")}</button><button className="danger-button" onClick={() => answerDeleteRequest(true)}>{t("delete.agree")}</button></div>
           </Modal>
         )}
         {incomingPurge && (
           <Modal onClose={() => setIncomingPurge(null)} className="small-modal" labelledBy="purge-request-title">
             <div className="danger-symbol warning-symbol"><Database size={22} /></div>
-            <h2 id="purge-request-title">Erase all conversation data?</h2>
-            <p className="modal-copy">{friends.find((friend) => friend.id === incomingPurge.friendId)?.nickname ?? "Your friend"} wants to erase every message and deletion log you two exchanged, on both devices. You stay friends.</p>
-            <div className="modal-actions vertical-mobile"><button className="secondary-button" onClick={() => answerPurge(false)}>Keep history</button><button className="danger-button" onClick={() => answerPurge(true)}>Agree and erase</button></div>
+            <h2 id="purge-request-title">{t("delete.purgeTitle")}</h2>
+            <p className="modal-copy">{friends.find((friend) => friend.id === incomingPurge.friendId)?.nickname ?? t("friends.friendFallback")} wants to erase every message and deletion log you two exchanged, on both devices. You stay friends.</p>
+            <div className="modal-actions vertical-mobile"><button className="secondary-button" onClick={() => answerPurge(false)}>{t("delete.keepHistory")}</button><button className="danger-button" onClick={() => answerPurge(true)}>{t("delete.agreeErase")}</button></div>
           </Modal>
         )}
       </AnimatePresence>
