@@ -2070,6 +2070,19 @@ function SettingsDialog({
         </button>
       </div>
 
+      <p className="small-label section-gap">Legal</p>
+      <div className="action-list compact-actions">
+        <button onClick={onShowTerms}>
+          <ScrollText size={18} />
+          <span>
+            <strong>Terms of Service</strong>
+            <small>
+              Version {TERMS_VERSION} · {termsAccepted ? "accepted on this identity" : "not accepted yet"}
+            </small>
+          </span>
+        </button>
+      </div>
+
       <div className="technical-note"><Info size={16} /><p>Retention: direct chats keep {DIRECT_LIMIT} entries, groups keep members × {GROUP_PER_MEMBER}. Anything older than 30 days is removed automatically. Deletion logs count toward these limits. A friend is only removed unilaterally if a deletion request was submitted and they remained offline for 1 month without connecting.</p></div>
     </Modal>
   );
@@ -4146,6 +4159,13 @@ function App() {
   const handleCopy = (text: string, label = "Copied") => {
     if (!text) return;
     copyText(text).then((ok) => notify(ok ? label : t("common.copyFailed")));
+  };
+
+  /** Records Terms acceptance for a brand-new identity at creation time. */
+  const recordTermsFor = (accountId: string) => {
+    const next = acceptTerms(loadTerms().records, accountId);
+    setTerms(next);
+    saveTerms(next);
   };
 
   /** Records Terms acceptance for a brand-new identity at creation time. */
