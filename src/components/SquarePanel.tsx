@@ -91,11 +91,23 @@ export function SquarePanel({
     composerRef.current?.focus();
   };
 
+  /**
+   * Sends the quoted reply.
+   *
+   * If the parent vanished from the history while the user was typing, the text
+   * is still posted as a top-level entry instead of being dropped silently, and
+   * a reply to a reply climbs to the thread root so every thread stays one level
+   * deep and nothing ends up orphaned.
+   */
   const sendReply = () => {
     const body = replyBody.trim();
-    const parent = replyDraft ? byId.get(replyDraft.messageId) : undefined;
     if (!body) return;
+    const cached = replyDraft ? byId.get(replyDraft.messageId) : undefined;
+    const parent = cached && cached.kind === "reply" && cached.replyTo
+      ? byId.get(cached.replyTo) ?? cached
+      : cached;
     if (parent) onReply(parent, body);
+    else onPost(body);
     setReplyBody("");
     setReplyDraft(null);
   };
@@ -185,6 +197,7 @@ export function SquarePanel({
               className="icon-button tiny"
               onClick={() => { setReplyDraft(null); setReplyBody(""); }}
               aria-label={t("messages.cancelReply")}
+              title={t("messages.cancelReply")}
             >
               <X size={13} />
             </button>

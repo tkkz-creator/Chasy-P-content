@@ -154,6 +154,14 @@ export function shouldRelay(post: SquarePost, relay: SquareRelay): boolean {
   return true;
 }
 
+/** The counter slot for a post, opened when the post is accepted. */
+export const RELAY_COPIES_IDLE = 1;
+
+/** True when this device may carry a freshly accepted post (counters are pre-opened). */
+export function canCarry(relay: SquareRelay, postId: string): boolean {
+  return (relay.relayCopies[postId] ?? RELAY_COPIES_IDLE) < SQUARE_MAX_RELAY_COPIES;
+}
+
 /** The copy this device hands to a neighbour. */
 export function relayCopy(post: SquarePost): SquarePost {
   return { ...post, hops: post.hops + 1 };
@@ -201,6 +209,29 @@ export function queueSquarePosts(relay: SquareRelay, posts: SquarePost[]): Squar
   };
 }
 
+/**
+ * Opens the relay slot for posts this device is about to carry, so the copy
+ * budget and the `seen` list stay one operation.
+ */
+export function gateFor(relay: SquareRelay, ids: string[]): SquareRelay {
+  const seen = [...relay.seen];
+  const known = new Set(seen);
+  const relayCopies = { ...relay.relayCopies };
+  for (const id of ids) {
+    if (!known.has(id)) { known.add(id); seen.push(id); }
+    if (relayCopies[id] === undefined) relayCopies[id] = RELAY_COPIES_IDLE;
+  }
+  const keys = Object.keys(relayCopies);
+  if (keys.length > SQUARE_SEEN_LIMIT) {
+    for (const key of keys.slice(0, keys.length - SQUARE_SEEN_LIMIT)) delete relayCopies[key];
+  }
+  return {
+    ...relay,
+    seen: seen.length > SQUARE_SEEN_LIMIT ? seen.slice(seen.length - SQUARE_SEEN_LIMIT) : seen,
+    relayCopies,
+  };
+}
+
 /** Marks posts as handled, keeping the seen list bounded and newest-last. */
 export function markSeen(relay: SquareRelay, ids: string[]): SquareRelay {
   const seen = [...relay.seen];
@@ -214,7 +245,9 @@ export function markSeen(relay: SquareRelay, ids: string[]): SquareRelay {
 
 /** Drains the inbox (called when the square becomes visible again). */
 export function drainInbox(relay: SquareRelay): { relay: SquareRelay; posts: SquarePost[] } {
-  const posts = relay.inbox.slice(0, SQUARE_QUEUE_LIMIT);
+  // Everything goes in one pass: `queueSquarePosts` already bounds the inbox, so
+  // taking a fixed slice here would silently lose the overflow forever.
+  const posts = relay.inbox;
   const drained = new Set(posts.map((item) => item.id));
   return {
     relay: { ...relay, inbox: relay.inbox.filter((item) => !drained.has(item.id)) },

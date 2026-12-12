@@ -58,7 +58,7 @@ export const zhHans: Catalogue = {
   "onboarding.termsDetail": "包括开放聊天与公共广场规则：房间对所有持有房间代码的人公开，你以匿名身份出现，房主及其管理员可以制定规则、过滤违禁词并移除参与者。",
   "onboarding.agree": "同意并进入",
   "onboarding.disagree": "不同意",
-  "onboarding.footer": "本地优先 · WebRTC · 可选共享存储",
+  "onboarding.footer": "本地优先 · WebRTC · 无账号、无服务器",
   "onboarding.illustration": "两个对等节点连接的示意图",
   "onboarding.encrypted": "加密的 WebRTC 数据通道",
 

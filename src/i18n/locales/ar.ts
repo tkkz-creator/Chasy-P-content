@@ -58,7 +58,7 @@ export const ar: Catalogue = {
   "onboarding.termsDetail": "وتشمل قواعد الدردشة المفتوحة والساحة العامة: الغرف مفتوحة لكل من يحمل رمز الغرفة، وتظهر بهوية مجهولة، ويمكن للمالك والمشرفين وضع القواعد وحجب الكلمات الممنوعة وإخراج المشاركين.",
   "onboarding.agree": "أوافق وأدخل",
   "onboarding.disagree": "لا أوافق",
-  "onboarding.footer": "محلي أولًا · WebRTC · تخزين مشترك اختياري",
+  "onboarding.footer": "محلي أولًا · WebRTC · بلا حساب وبلا خادم",
   "onboarding.illustration": "رسم لطرفين متصلين",
   "onboarding.encrypted": "قناة بيانات WebRTC مشفّرة",
 

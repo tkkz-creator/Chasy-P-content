@@ -58,7 +58,7 @@ export const ja: Catalogue = {
   "onboarding.termsDetail": "オープンチャットと公共広場のルールを含みます。部屋はコードを知るすべての人に公開され、あなたは匿名で表示されます。オーナーと管理者はルールを定め、禁止語を伏せ字にし、参加者を退出させることができます。",
   "onboarding.agree": "同意してはじめる",
   "onboarding.disagree": "同意しない",
-  "onboarding.footer": "ローカル優先 · WebRTC · 共有ストレージは任意",
+  "onboarding.footer": "ローカル優先 · WebRTC · アカウントもサーバーもなし",
   "onboarding.illustration": "2 つのピアをつなぐ図",
   "onboarding.encrypted": "暗号化された WebRTC データチャネル",
 

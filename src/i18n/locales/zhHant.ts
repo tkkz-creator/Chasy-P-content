@@ -58,7 +58,7 @@ export const zhHant: Catalogue = {
   "onboarding.termsDetail": "包含開放聊天與公共廣場規則：房間對所有持有房間代碼的人公開，你以匿名身分出現，房主及其管理員可以訂定規則、過濾違禁詞並移除參與者。",
   "onboarding.agree": "同意並進入",
   "onboarding.disagree": "不同意",
-  "onboarding.footer": "本機優先 · WebRTC · 可選共享儲存",
+  "onboarding.footer": "本地優先 · WebRTC · 無帳號、無伺服器",
   "onboarding.illustration": "兩個對等節點連線的示意圖",
   "onboarding.encrypted": "加密的 WebRTC 資料通道",
 

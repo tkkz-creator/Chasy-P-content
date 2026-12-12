@@ -64,7 +64,7 @@ export const en: Catalogue = {
   "onboarding.termsDetail": "Includes the Open Chat and Public Square rules: rooms are public to anyone with the code, you appear anonymously, and room Owners and their administrators can set rules, filter banned words, and remove participants.",
   "onboarding.agree": "Agree and enter",
   "onboarding.disagree": "Disagree",
-  "onboarding.footer": "Local-first · WebRTC · Optional shared storage",
+  "onboarding.footer": "Local-first · WebRTC · No account, no server",
   "onboarding.illustration": "Illustration of two peers connecting",
   "onboarding.encrypted": "Encrypted WebRTC data channel",
 

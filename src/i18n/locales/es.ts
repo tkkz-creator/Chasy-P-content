@@ -58,7 +58,7 @@ export const es: Catalogue = {
   "onboarding.termsDetail": "Incluye las normas de Open Chat y de la plaza pública: las salas están abiertas a quien tenga el código, apareces de forma anónima y el dueño y sus administradores pueden fijar reglas, ocultar palabras prohibidas y expulsar participantes.",
   "onboarding.agree": "Aceptar y entrar",
   "onboarding.disagree": "No acepto",
-  "onboarding.footer": "Local primero · WebRTC · almacenamiento compartido opcional",
+  "onboarding.footer": "Local primero · WebRTC · Sin cuenta ni servidor",
   "onboarding.illustration": "Ilustración de dos pares conectados",
   "onboarding.encrypted": "Canal de datos WebRTC cifrado",
 

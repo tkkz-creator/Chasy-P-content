@@ -58,7 +58,7 @@ export const ru: Catalogue = {
   "onboarding.termsDetail": "Включая правила Open Chat и публичной площади: комнаты открыты всем, кто знает код, вы появляетесь анонимно, а владелец и его администраторы могут задавать правила, скрывать запрещённые слова и удалять участников.",
   "onboarding.agree": "Принять и войти",
   "onboarding.disagree": "Не принимать",
-  "onboarding.footer": "Сначала локально · WebRTC · общее хранилище по желанию",
+  "onboarding.footer": "Сначала локально · WebRTC · Без аккаунта и сервера",
   "onboarding.illustration": "Схема двух соединённых узлов",
   "onboarding.encrypted": "Зашифрованный канал данных WebRTC",
 

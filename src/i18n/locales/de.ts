@@ -58,7 +58,7 @@ export const de: Catalogue = {
   "onboarding.termsDetail": "Einschließlich der Regeln für Open Chat und den öffentlichen Platz: Räume sind offen für alle mit dem Code, du erscheinst anonym, und Besitzer und Admins können Regeln festlegen, verbotene Wörter maskieren und Teilnehmende entfernen.",
   "onboarding.agree": "Akzeptieren und eintreten",
   "onboarding.disagree": "Nicht akzeptieren",
-  "onboarding.footer": "Lokal zuerst · WebRTC · optionaler gemeinsamer Speicher",
+  "onboarding.footer": "Lokal zuerst · WebRTC · Kein Konto, kein Server",
   "onboarding.illustration": "Darstellung zweier verbundener Peers",
   "onboarding.encrypted": "Verschlüsselter WebRTC-Datenkanal",
 

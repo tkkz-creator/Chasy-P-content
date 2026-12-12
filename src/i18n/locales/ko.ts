@@ -58,7 +58,7 @@ export const ko: Catalogue = {
   "onboarding.termsDetail": "오픈 채팅과 공용 광장 규칙을 포함합니다. 방은 방 코드를 가진 누구에게나 공개되며, 당신은 익명으로 표시됩니다. 방장과 관리자는 규칙을 정하고 금지어를 가리고 참가자를 내보낼 수 있습니다.",
   "onboarding.agree": "동의하고 시작",
   "onboarding.disagree": "동의하지 않음",
-  "onboarding.footer": "로컬 우선 · WebRTC · 선택적 공유 저장소",
+  "onboarding.footer": "로컬 우선 · WebRTC · 계정도 서버도 없음",
   "onboarding.illustration": "두 피어가 연결된 그림",
   "onboarding.encrypted": "암호화된 WebRTC 데이터 채널",
 

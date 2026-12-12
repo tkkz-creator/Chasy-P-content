@@ -37,6 +37,7 @@ import {
 import {
   appendOpenMessage,
   emptyOpenChatState,
+  normalizeOpenChatMessage,
   normalizeOpenChatState,
   type OpenChatMessage,
   type OpenChatState,
@@ -65,9 +66,10 @@ import {
   SQUARE_POST_MAX,
   SQUARE_SEEN_LIMIT,
   SQUARE_REPLY_LIMIT,
+  canCarry,
   drainInbox,
   emptySquareRelay,
-  markSeen,
+  gateFor,
   mergeSquarePosts,
   normalizeSquarePost,
   noteRelay,
@@ -1225,7 +1227,7 @@ function Onboarding({
                 disabled={!age || !risk || !availability || !termsChecked}
                 onClick={() => onCreate(makeProfile(nickname, bio))}
               >
-                Agree and enter
+                {t("onboarding.agree")}
               </button>
             </div>
           </motion.section>
@@ -1462,7 +1464,7 @@ function EditProfileDialog({
                 disabled={!consentAgreed}
                 onClick={applyPendingImage}
               >
-                Apply icon
+                {t("identity.iconApply")}
               </button>
               <button
                 type="button"
@@ -1496,7 +1498,7 @@ function EditProfileDialog({
                 className="secondary-button small danger-text"
                 onClick={() => setAvatarImage(null)}
               >
-                <Trash2 size={14} /> Remove icon (use text)
+                <Trash2 size={14} /> {t("identity.iconRemove")}
               </button>
             )}
           </div>
@@ -1510,7 +1512,7 @@ function EditProfileDialog({
         disabled={!valid || pendingImage !== null}
         onClick={() => onSave(nickname, bio, avatarImage)}
       >
-        Save profile
+        {t("identity.save")}
       </button>
     </Modal>
   );
@@ -2903,20 +2905,49 @@ function App() {
     [ocBroadcast, ocMutate, ocRoute]
   );
 
-  /** Accepts a room message, masking banned words with the room's own list. */
+  /**
+   * Accepts a room message, masking banned words with the room's own list.
+   *
+   * `fromPeerId` is the peer the packet actually arrived from. A member may only
+   * speak for its own seat; the host is the one hop that may forward somebody
+   * else's message, so it passes the author's roster peer id instead.
+   */
   const ocHandleMessage = useCallback(
-    (roomId: string, message: OpenChatMessage) => {
+    (roomId: string, message: OpenChatMessage, fromPeerId: string) => {
       const ownerId = activeIdRef.current;
       const state = ownerId ? dataRef.current.openChat?.[ownerId] : undefined;
       const room = state?.rooms[roomId];
       if (!room) return;
-      const seatedAuthor = room.members.some((member) => member.id === message.seatId);
       const isMine = state?.membership[roomId]?.memberId === message.seatId;
-      if (!seatedAuthor && !isMine) return;
-      const authorPeerId = room.members.find((member) => member.id === message.seatId)?.peerId ?? "";
-      if (authorPeerId && (state?.bans[roomId] ?? []).includes(authorPeerId)) return;
-      const text = message.kind === "system" ? message.text : maskBannedWords(message.text, room.bannedWords);
-      ocAppendMessage(roomId, { ...message, text, roomId });
+      const author = room.members.find((member) => member.id === message.seatId);
+      if (!author && !isMine) return;
+      // A member must not be able to post as somebody else: the handle comes from
+      // the roster, and the author seat must match the peer that sent it.
+      if (!isMine && (!author || !fromPeerId || author.peerId !== fromPeerId)) return;
+      if (author && (state?.bans[roomId] ?? []).includes(author.peerId)) return;
+      const safe = normalizeOpenChatMessage(message, roomId);
+      if (!safe) return;
+      const mineHandle = state?.membership[roomId];
+      const senderName = isMine
+        ? mineHandle
+          ? `${mineHandle.nickname ?? ""}#${String(mineHandle.tag ?? "").padStart(4, "0")}`
+          : safe.senderName
+        : author
+          ? `${author.nickname ?? ""}#${String(author.tag ?? "").padStart(4, "0")}`
+          : safe.senderName;
+      const text = safe.kind === "system" ? safe.text : maskBannedWords(safe.text, room.bannedWords);
+      // Quoted text is masked with the same list, otherwise a muted word would
+      // survive inside a reply's quote strip.
+      const replyPreview = safe.replyPreview
+        ? { ...safe.replyPreview, text: maskBannedWords(safe.replyPreview.text, room.bannedWords) }
+        : undefined;
+      ocAppendMessage(roomId, {
+        ...safe,
+        roomId,
+        senderName,
+        replyPreview,
+        text,
+      });
     },
     [ocAppendMessage]
   );
@@ -3032,7 +3063,7 @@ function App() {
 
   /** Single entry point for every inbound Open Chat packet. */
   const ocHandlePacket = useCallback(
-    (raw: unknown, roomId: string) => {
+    (raw: unknown, roomId: string, fromPeerId = "") => {
       if (!raw || typeof raw !== "object") return;
       const envelope = raw as { packet?: unknown; target?: unknown };
       const packet = (envelope.packet ?? raw) as OpenChatPacket;
@@ -3102,7 +3133,11 @@ function App() {
           ocApplySync(packet, roomId);
           return;
         case "oc-msg": {
-          ocHandleMessage(roomId, packet.message);
+          // The host re-broadcasts on behalf of the author, so it passes the
+          // roster peer id; everybody else vouches only for themselves.
+          const authorPeerId =
+            room.members.find((member) => member.id === packet.message?.seatId)?.peerId ?? "";
+          ocHandleMessage(roomId, packet.message, iAmHost ? authorPeerId : fromPeerId);
           // Star topology: the host is the only node every member is connected
           // to, so it re-broadcasts a member's message to the other members.
           if (iAmHost) {
@@ -3162,7 +3197,7 @@ function App() {
     const attach = (conn: DataConnection) => {
       conn.on("data", (payload) => {
         if (disposed) return;
-        ocHandlePacketRef.current?.(payload, roomId);
+        ocHandlePacketRef.current?.(payload, roomId, conn.peer);
       });
       conn.on("error", () => undefined);
       return conn;
@@ -3346,13 +3381,16 @@ function App() {
       return;
     }
 
+    // If the quoted message fell out of the history while the user was typing,
+    // send their text anyway rather than dropping it.
+    const quoted = ocReplyDraft ? ocMessages.some((item) => item.id === ocReplyDraft.messageId) : false;
     const message: OpenChatMessage = {
       id: uid(),
       roomId: ocRoom.id,
       seatId: ocMembership.memberId,
       userNumber: ocMembership.userNumber,
       senderName: myHandleLabel,
-      ...replyFields(ocReplyDraft),
+      ...replyFields(quoted ? ocReplyDraft : null),
       text: maskBannedWords(text, ocRoom.bannedWords),
       kind: "text",
       sentAt: Date.now(),
@@ -3404,18 +3442,24 @@ function App() {
 
   const beginReplyOpenChat = (message: OpenChatMessage) => {
     if (!active) return;
+    // Threads stay one level deep: quoting a quote targets the thread root, so a
+    // reply can never be orphaned by its own parent scrolling out of history.
+    const root =
+      message.replyTo && message.kind !== "system"
+        ? ocMessages.find((item) => item.id === message.replyTo) ?? message
+        : message;
     setOcReplyDraft(
       toReplyDraft(
         {
-          id: message.id,
-          senderId: message.seatId,
-          senderName: message.senderName ?? myHandleLabel,
-          text: message.text,
-          kind: message.kind,
-          sentAt: message.sentAt,
+          id: root.id,
+          senderId: root.seatId,
+          senderName: root.senderName ?? myHandleLabel,
+          text: root.text,
+          kind: root.kind,
+          sentAt: root.sentAt,
         },
         t("common.you"),
-        message.seatId === ocMySeatId
+        root.seatId === ocMySeatId
       )
     );
   };
@@ -4912,7 +4956,8 @@ function App() {
       if (!posts.length) return;
       squareMutate((state) => {
         state.posts = mergeSquarePosts(state.posts, posts, SQUARE_MESSAGE_LIMIT);
-        state.relay = markSeen(state.relay, posts.map((post) => post.id));
+        // Seen + relay slot in one step: a post we hold must still be carriable.
+        state.relay = gateFor(state.relay, posts.map((post) => post.id));
       });
     },
     [squareMutate]
@@ -4942,7 +4987,10 @@ function App() {
       }
       if (sent > 0) {
         squareMutate((state) => {
-          state.relay = noteRelay(state.relay, post.id);
+          // The slot was opened on ingest; counting here keeps it honest.
+          state.relay = canCarry(state.relay, post.id)
+            ? noteRelay(state.relay, post.id)
+            : state.relay;
         });
       }
       return sent;
@@ -4953,11 +5001,18 @@ function App() {
   const squareSend = useCallback(
     (body: string, kind: "post" | "reply", replyTo: SquarePost | null) => {
       if (!active) return;
-      ensureSquareHandle();
       const limit = kind === "reply" ? SQUARE_REPLY_LIMIT : SQUARE_POST_MAX;
       const trimmed = body.trim().slice(0, limit);
       if (!trimmed) return;
-      const handle = squareState?.handle ?? { nickname: "user1", tag: "0000" };
+      // Resolve the handle synchronously: a first post would otherwise be signed
+      // with the placeholder while `ensureSquareHandle` settled in the next render.
+      const handle =
+        dataRef.current.square?.[activeIdRef.current ?? ""]?.handle ??
+        (() => {
+          const nickname = defaultNickname(1);
+          return { nickname, tag: String(nextTag(nickname, [])).slice(0, 4) };
+        })();
+      ensureSquareHandle();
       const post: SquarePost = {
         id: uid(),
         kind,
@@ -4972,7 +5027,7 @@ function App() {
       squareIngest([post]);
       squareFanOut(post);
     },
-    [active, ensureSquareHandle, squareFanOut, squareSenderHash, squareIngest, squareState?.handle]
+    [active, ensureSquareHandle, squareFanOut, squareSenderHash, squareIngest]
   );
 
   /**
@@ -5108,12 +5163,9 @@ function App() {
             <ScrollText size={20} />
             <div>
               <strong>{t("terms.lock.title")}</strong>
-              <p>
-                This identity has not accepted Terms version {TERMS_VERSION} yet. Chasy P stays
-                read-only until you agree.
-              </p>
+              <p>{t("terms.lock.body", { version: TERMS_VERSION })}</p>
               <button className="primary-button small" onClick={() => setTermsReview(true)}>
-                Read and accept
+                {t("terms.lock.action")}
               </button>
             </div>
           </div>
@@ -5391,12 +5443,9 @@ function App() {
                   <div className="conversation-intro">
                     <div className="group-avatar intro-group"><Radio size={26} /></div>
                     <h2>{t("oc.connectingHost")}</h2>
-                    <p>
-                      Waiting for the room host. Open Chat rooms live only while at least one
-                      participant has Chasy P open.
-                    </p>
+                    <p>{t("oc.waitingHost")}</p>
                     <button className="secondary-button" onClick={ocBackToRooms}>
-                      Back to rooms
+                      {t("oc.backToRooms")}
                     </button>
                   </div>
                 )}
@@ -5915,7 +5964,7 @@ function App() {
               {peerOnline
                 ? (peerIsAway ? t("friends.connectedAway") : t("friends.connectedActive"))
                 : `Last reached ${formatLastSeen(lastSeenOf(selectedFriend.id, selectedFriend.addedAt))}`}
-              {timedOutRemovalFriends.some((item) => item.id === selectedFriend.id) && <em>· 30+ days offline since request</em>}
+              {timedOutRemovalFriends.some((item) => item.id === selectedFriend.id) && <em>· {t("friends.timedOutNote")}</em>}
             </div>
             <div className="action-list">
               {selectedFriend.deleteRequest?.direction === "in" && (
