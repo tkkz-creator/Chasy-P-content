@@ -314,8 +314,6 @@ const SESSION_KEY = "chsyp-active-account";
 const INVITE_PREFIX = "chsyp-invite-";
 const TRANSFER_PREFIX = "chsyp-xfer-";
 const TRANSFER_CHUNK = 14000;
-/** How many square posts are cached locally for offline reading. */
-const SQUARE_CACHE_LIMIT = 200;
 const MSG_LIMIT_SHORT = 100;
 const MSG_LIMIT_LONG = 500;
 const MONTH = 30 * 24 * 60 * 60 * 1000;
