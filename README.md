@@ -9,8 +9,26 @@ Live Demo: https://chasyp.pages.dev
 * **P2P Architecture:** Uses WebRTC for direct browser-to-browser communication.
 * **Privacy First:** Messages are exchanged directly between peers, ensuring high security and privacy.
 * **Real-time Chat:** Instant and seamless message delivery.
-* **Open Chat:** Anonymous public rooms — anyone with a 6-character code can join, and everyone appears only as `User: N`.
+* **Open Chat:** Anonymous public rooms — anyone with a 6-character code can join, and everyone appears under a self-chosen handle such as `user1#4821`.
+* **Public Square:** One shared room with threaded replies, backed by the Supabase project you configure in Settings.
+* **12 languages:** English, Simplified and Traditional Chinese, Japanese, Korean, Arabic (RTL), Spanish, French, German, Portuguese, Italian and Russian.
 * **Terms of Service:** Every identity must accept the Terms before it can send anything.
+
+## 🏛 Public Square
+
+The square is one shared room that survives when nobody is online, so it needs a
+place to leave a post: a single table in **your own** Supabase project. Nothing is
+uploaded anywhere until you turn shared storage on in Settings.
+
+1. Create a Supabase project and open the SQL editor.
+2. Run the script shown under *Settings → Shared storage → One-time database setup*.
+   It creates `public.chasyp` and enables row-level security with anon
+   `select`/`insert` and soft-delete policies.
+3. Paste the project URL and the **anon** key into Settings and save.
+
+Posts are rendered from the table, replies are linked by `reply_to`, and the
+`client_id` unique constraint makes retries idempotent. Direct messages and groups
+never touch Supabase.
 
 ## 🔓 Open Chat
 
@@ -25,8 +43,11 @@ no nickname, profile, bio, or friend list is ever shared with the room.
 | History kept per room | 300 messages |
 | Slow mode | 5 seconds between messages per seat |
 
-* **Anonymous naming:** every participant is assigned a seat number and shown as `User: 1`,
-  `User: 2`, and so on. Numbers are per-room and are never tied to an identity.
+* **Handles:** every participant is assigned a seat number and gets a default handle
+  (`user1`), and can rename themselves in Room settings. The display name is the
+  nickname plus four digits, e.g. `user1#4821`, so two people who pick the same
+  nickname stay distinguishable. The tag is generated once per seat and kept while
+  you stay in the room. Your account nickname, profile and friends are never shared.
   The Owner is shown as `Owner`, administrators as `Admin`.
 * **Room rules:** the Owner (or an administrator) writes rules that every joiner sees in the
   room and can re-open at any time.
@@ -66,7 +87,7 @@ Chasy P requires acceptance of its Terms before use:
 npm install
 npm run dev        # Vite dev server (see the note below)
 npm run typecheck  # tsc --noEmit
-npm test           # Vitest unit + smoke + protocol tests
+npm test           # Vitest unit + i18n + smoke + protocol tests
 npm run build      # typecheck, then a single-file production build
 ```
 
@@ -75,7 +96,11 @@ npm run build      # typecheck, then a single-file production build
 * `src/App.tsx` holds the application: identities, friends, groups, the PeerJS transport, and
   the Open Chat engine.
 * `src/lib/` contains the testable core: moderation, Open Chat rules/state/protocol,
-  wire-payload sanitizers, and Terms acceptance.
+  nicknames/handles, the Public Square transport and row mapping, wire-payload
+  sanitizers, and Terms acceptance.
+* `src/i18n/` holds the locale registry, the provider (`useT`/`useLocale`, persisted
+  per device, sets `<html lang/dir>`), and one catalogue per language. Tests assert
+  key parity, placeholder parity and that no value was left in English.
 * `src/components/` holds the dialogs (`Modal` provides the focus trap and unique title ids).
 * The build is deliberately a **single self-contained HTML file** (`vite-plugin-singlefile`),
   which is booted inside a sandboxed `iframe` (`src/main.tsx`).

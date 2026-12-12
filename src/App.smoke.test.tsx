@@ -46,6 +46,7 @@ vi.mock("framer-motion", async () => {
 });
 
 const { default: App } = await import("./App");
+const { TERMS_VERSION } = await import("./lib/terms");
 
 /**
  * Smoke tests: mount the real App and drive the first-run and Open Chat flows.
@@ -164,7 +165,7 @@ describe("Terms of Service gate", () => {
 
     const stored = JSON.parse(localStorage.getItem("chsyp-terms-v1")!);
     expect(stored.records).toHaveLength(1);
-    expect(stored.records[0].termsVersion).toBe(1);
+    expect(stored.records[0].termsVersion).toBe(TERMS_VERSION);
   });
 
   it("can be read from onboarding without leaving it", async () => {
@@ -242,7 +243,7 @@ describe("Terms of Service gate", () => {
 });
 
 describe("Open Chat", () => {
-  it("creates a room and shows anonymous User: 1", async () => {
+  it("creates a room and shows an anonymous user1#NNNN handle", async () => {
     await act(async () => {
       root.render(<App />);
     });
@@ -261,7 +262,7 @@ describe("Open Chat", () => {
     expect(document.body.textContent).toContain("1/500 members");
     // Anonymous seat label lives in the composer placeholder, not in text.
     const composer = document.querySelector(".composer input") as HTMLInputElement;
-    expect(composer.placeholder).toBe("Message as User: 1");
+    expect(composer.placeholder).toMatch(/^Message as user1#\d{4}$/);
   });
 
   it("removes a room from the list when the Owner deletes it", async () => {
@@ -308,5 +309,267 @@ describe("Open Chat", () => {
 
     const bodies = Array.from(document.querySelectorAll(".oc-message-body")).map((n) => n.textContent);
     expect(bodies).toContain("buy ***** now please");
+  });
+
+  it("renames a seat and keeps the tag, showing nickname#tag in the room", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+    await click(findButton("Open"));
+    await click(findButton("Create or join a room"));
+    await setInput(document.getElementById("oc-name") as HTMLInputElement, "Renamed Room");
+    await click(findButton("Create room as Owner"));
+
+    // The seat handle is shown in the composer placeholder, not in the DOM text.
+    const composerInput = document.querySelector(".app-shell .composer input, .composer input") as HTMLInputElement;
+    const before = composerInput.placeholder;
+    const tag = before.match(/#(\d{4})$/)?.[1];
+    expect(tag).toBeTruthy();
+
+    await click(document.querySelector('[aria-label="Room settings"]') as HTMLElement);
+    const nicknameInput = document.querySelector(".oc-nickname-card input") as HTMLInputElement;
+    expect(nicknameInput).toBeTruthy();
+    await setInput(nicknameInput, "yu_ki");
+    // The live preview in the dialog already shows the new handle.
+    expect(document.querySelector(".oc-handle-preview")?.textContent).toBe(`yu_ki#${tag}`);
+    await click(findButton("Save"));
+
+    // Renaming keeps the four-digit tag and updates the composer placeholder.
+    expect((document.querySelector(".composer input") as HTMLInputElement).placeholder).toBe(
+      `Message as yu_ki#${tag}`
+    );
+
+    // The new handle is sent with the next message, so the room shows it.
+    await setInput(document.querySelector(".composer input") as HTMLInputElement, "hello room");
+    await click(document.querySelector(".send-button") as HTMLElement);
+    expect(document.body.textContent).toContain(`yu_ki#${tag}`);
+  });
+
+  it("rejects a nickname that is too short with an inline error", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+    await click(findButton("Open"));
+    await click(findButton("Create or join a room"));
+    await setInput(document.getElementById("oc-name") as HTMLInputElement, "Short Room");
+    await click(findButton("Create room as Owner"));
+
+    await click(document.querySelector('[aria-label="Room settings"]') as HTMLElement);
+    await setInput(document.querySelector(".oc-nickname-card input") as HTMLInputElement, "ab");
+    await click(findButton("Save"));
+    expect(document.body.textContent).toContain("Use 3–12 letters, numbers, or underscore.");
+    // The seat keeps its original handle.
+    expect((document.querySelector(".composer input") as HTMLInputElement).placeholder).toMatch(
+      /^Message as user1#\d{4}$/
+    );
+  });
+});
+
+describe("Public Square", () => {
+  it("explains how to switch on shared storage before it is configured", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+
+    await click(findButton("Square"));
+    expect(document.body.textContent).toContain("Public Square");
+    expect(document.body.textContent).toContain("Shared storage is off for this identity");
+
+    // The empty state's button opens Settings, where the project URL goes.
+    await click(findButton("Enable shared storage"));
+    expect(document.body.textContent).toContain("Shared storage (optional)");
+    expect(document.body.textContent).toContain("Supabase project URL");
+  });
+
+  it("reads and posts through a configured project", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+
+    // Configure shared storage the way the settings dialog does.
+    await click(document.querySelector('[aria-label="Settings"]') as HTMLElement);
+    await setInput(
+      document.querySelector(".form-stack input.text-input") as HTMLInputElement,
+      "https://demo.supabase.co"
+    );
+    const keyInput = Array.from(document.querySelectorAll<HTMLInputElement>(".form-stack input"))
+      .find((input) => input.type === "password") as HTMLInputElement;
+    await setInput(keyInput, "anon-key");
+    await click(findButton("Save"));
+
+    const calls: { url: string; init: RequestInit }[] = [];
+    const fetchMock = async (url: string, init: RequestInit) => {
+      calls.push({ url: String(url), init });
+      if (init.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>[];
+        return {
+          ok: true,
+          json: async () => body.map((row, index) => ({ id: `row-${index}`, created_at: new Date().toISOString(), ...row })),
+        } as Response;
+      }
+      return { ok: true, json: async () => [] } as Response;
+    };
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    try {
+      await click(document.querySelector('.modal-header .icon-button') as HTMLElement);
+      await click(findButton("Square"));
+      await click(document.querySelector('[aria-label="Retry"]') as HTMLElement);
+      expect(calls[0].url).toContain("https://demo.supabase.co/rest/v1/chasyp");
+      expect(calls[0].url).toContain("room_code=eq.square");
+
+      const composer = document.querySelector(".square-composer textarea") as HTMLTextAreaElement;
+      await setTextarea(composer, "hello square");
+      await click(findButton("Post"));
+
+      const post = calls.find((call) => call.init.method === "POST");
+      expect(post).toBeTruthy();
+      const payload = JSON.parse(String(post!.init.body)) as Record<string, unknown>[];
+      expect(payload[0].room_code).toBe("square");
+      expect(payload[0].body).toBe("hello square");
+      expect(String(payload[0].nickname)).toMatch(/^[A-Za-z0-9_]{3,12}$/);
+      expect(String(payload[0].tag)).toMatch(/^\d{4}$/);
+      // The post is rendered immediately, without waiting for the round trip.
+      expect(document.querySelectorAll(".square-post")).toHaveLength(1);
+      expect(document.body.textContent).toContain("hello square");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("Replies", () => {
+  /** Seeds one sent message in the direct chat so the row can be interacted with. */
+  const seedDirectMessage = async () => {
+    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    const me = stored.accounts[0];
+    const friendId = "friend-1";
+    const now = Date.now();
+    stored.friends[me.id] = [
+      {
+        id: friendId,
+        peerId: "peer-1",
+        nickname: "Yuki",
+        bio: "",
+        color: "#334455",
+        createdAt: now,
+        addedAt: now,
+        relation: "active",
+      },
+    ];
+    stored.messages[me.id] = {
+      [friendId]: [
+        {
+          id: "msg-1",
+          chatId: friendId,
+          senderId: friendId,
+          senderName: "Yuki",
+          text: "the original message",
+          kind: "text",
+          sentAt: now - 1000,
+          status: "sent",
+        },
+      ],
+    };
+    localStorage.setItem("chsyp-local-v1", JSON.stringify(stored));
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await click(document.querySelector(".conversation-row") as HTMLElement);
+  };
+
+  it("quotes the parent and sends the reply with its snapshot", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+    await seedDirectMessage();
+
+    const bubble = document.querySelector(".message-bubble") as HTMLElement;
+    expect(bubble.textContent).toContain("the original message");
+
+    // Right-click opens the action sheet (long-press does the same on touch).
+    await act(async () => {
+      bubble.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(document.body.textContent).toContain("Message actions");
+    await click(findButton("Reply"));
+
+    // The composer shows what is being quoted.
+    expect(document.querySelector(".composer-reply")?.textContent).toContain("Yuki");
+    expect(document.querySelector(".composer-reply")?.textContent).toContain("the original message");
+
+    const composer = document.querySelector(".composer input") as HTMLInputElement;
+    await setInput(composer, "answering you");
+    await click(document.querySelector(".send-button") as HTMLElement);
+
+    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    const thread = stored.messages[stored.accounts[0].id]["friend-1"];
+    const reply = thread.at(-1);
+    expect(reply.text).toBe("answering you");
+    expect(reply.replyTo).toBe("msg-1");
+    expect(reply.replyPreview).toEqual({ senderName: "Yuki", text: "the original message" });
+    // The quote is rendered inline, and the composer strip is gone again.
+    expect(document.querySelector(".reply-quote")?.textContent).toContain("the original message");
+    expect(document.querySelector(".composer-reply")).toBeNull();
+  });
+
+  it("cancels a pending reply", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+    await seedDirectMessage();
+
+    const bubble = document.querySelector(".message-bubble") as HTMLElement;
+    await act(async () => {
+      bubble.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    await click(findButton("Reply"));
+    await click(document.querySelector('[aria-label="Cancel reply"]') as HTMLElement);
+    expect(document.querySelector(".composer-reply")).toBeNull();
+
+    await setInput(document.querySelector(".composer input") as HTMLInputElement, "plain");
+    await click(document.querySelector(".send-button") as HTMLElement);
+    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    const thread = stored.messages[stored.accounts[0].id]["friend-1"];
+    expect(thread.at(-1).replyTo).toBeUndefined();
+  });
+
+  it("only offers Delete for your own messages", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+    await seedDirectMessage();
+
+    const bubble = document.querySelector(".message-bubble") as HTMLElement;
+    await act(async () => {
+      bubble.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    const labels = Array.from(document.querySelectorAll(".action-list strong")).map((n) => n.textContent);
+    expect(labels).toContain("Reply");
+    expect(labels).toContain("Copy");
+    expect(labels).not.toContain("Delete");
   });
 });

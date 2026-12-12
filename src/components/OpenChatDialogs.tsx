@@ -29,7 +29,7 @@ import {
   OPEN_CHAT_RULES_MAX,
   OPEN_CHAT_TOPIC_MAX,
   adminCount,
-  anonymousLabel,
+  seatLabel,
   canPromoteToAdmin,
   isValidRoomCode,
   normalizeRoomCode,
@@ -39,6 +39,13 @@ import {
   type OpenChatMember,
   type OpenChatRoom,
 } from "../lib/openchat";
+import {
+  NICKNAME_MAX,
+  isValidNickname,
+  openChatLabel,
+  sanitizeNickname,
+} from "../lib/nickname";
+import { useT } from "../i18n/I18nProvider";
 
 type Clipboard = (text: string, label: string) => void;
 
@@ -64,37 +71,38 @@ export function OpenChatLobby({
   const [topic, setTopic] = useState("");
   const [rules, setRules] = useState("");
   const [code, setCode] = useState("");
+  const t = useT();
 
   const canCreate = normalizeRoomName(name).length >= 3;
 
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="openchat-lobby-title">
       <ModalHeader
-        title="Open Chat"
-        subtitle="Anonymous public rooms. You appear only as “User: N”."
+        title={t("oc.title")}
+        subtitle={t("oc.lobbySubtitle")}
         onClose={onClose}
       />
 
       <div className="segmented-control">
         <button className={mode === "create" ? "active" : ""} onClick={() => setMode("create")}>
-          Create a room
+          {t("oc.createTab")}
         </button>
         <button className={mode === "join" ? "active" : ""} onClick={() => setMode("join")}>
-          Join with a code
+          {t("oc.joinTab")}
         </button>
       </div>
 
       {mode === "create" ? (
         <div className="form-stack">
           <label className="field-label" htmlFor="oc-name">
-            Room name
+            {t("oc.roomName")}
           </label>
           <div className="field-shell">
             <input
               id="oc-name"
               value={name}
               onChange={(event) => setName(event.target.value.slice(0, OPEN_CHAT_NAME_MAX))}
-              placeholder="Late night talk"
+              placeholder={t("oc.roomNamePlaceholder")}
               autoComplete="off"
             />
             <span>
@@ -103,14 +111,14 @@ export function OpenChatLobby({
           </div>
 
           <label className="field-label" htmlFor="oc-topic">
-            Topic <em className="optional-tag">optional</em>
+            {t("oc.topic")} <em className="optional-tag">{t("oc.optionalTag")}</em>
           </label>
           <div className="field-shell">
             <input
               id="oc-topic"
               value={topic}
               onChange={(event) => setTopic(event.target.value.slice(0, OPEN_CHAT_TOPIC_MAX))}
-              placeholder="What is this room about?"
+              placeholder={t("oc.topicPlaceholder")}
             />
             <span>
               {topic.length}/{OPEN_CHAT_TOPIC_MAX}
@@ -118,7 +126,7 @@ export function OpenChatLobby({
           </div>
 
           <label className="field-label" htmlFor="oc-rules">
-            Room rules <em className="optional-tag">shown to everyone who joins</em>
+            {t("oc.rules")} <em className="optional-tag">{t("oc.rulesHint")}</em>
           </label>
           <div className="field-shell textarea-shell">
             <textarea
@@ -126,7 +134,7 @@ export function OpenChatLobby({
               rows={4}
               value={rules}
               onChange={(event) => setRules(event.target.value.slice(0, OPEN_CHAT_RULES_MAX))}
-              placeholder="Be kind. No spam. Stay on topic."
+              placeholder={t("oc.rulesPlaceholder")}
             />
             <span>
               {rules.length}/{OPEN_CHAT_RULES_MAX}
@@ -140,11 +148,13 @@ export function OpenChatLobby({
             disabled={!canCreate || !!busy}
             onClick={() => onCreate(normalizeRoomName(name), normalizeRoomTopic(topic), normalizeRoomRules(rules))}
           >
-            <Sparkles size={15} /> Create room as Owner
+            <Sparkles size={15} /> {t("oc.create")}
           </button>
           <p className="dialog-footnote">
-            A room holds up to {OPEN_CHAT_MAX_MEMBERS} members and {OPEN_CHAT_MAX_ADMINS} administrators.
-            As Owner you set the rules and banned words, and can appoint moderators.
+            {t("oc.createFootnote", {
+              members: OPEN_CHAT_MAX_MEMBERS,
+              admins: OPEN_CHAT_MAX_ADMINS,
+            })}
           </p>
         </div>
       ) : (
@@ -156,7 +166,7 @@ export function OpenChatLobby({
           }}
         >
           <label className="field-label" htmlFor="oc-code">
-            6-character room code
+            {t("oc.joinCodeLabel")}
           </label>
           <input
             id="oc-code"
@@ -169,18 +179,15 @@ export function OpenChatLobby({
           />
           {busy && <p className="invite-status centered">{busy}</p>}
           <button className="primary-button wide" disabled={!isValidRoomCode(code) || !!busy}>
-            <Radio size={15} /> Join room
+            <Radio size={15} /> {t("oc.join")}
           </button>
-          <p className="dialog-footnote">
-            Anyone with the code can join. Your nickname, profile, and friends are never shared with
-            the room — only your anonymous number.
-          </p>
+          <p className="dialog-footnote">{t("oc.joinFootnote")}</p>
         </form>
       )}
 
       {joinedRooms.length > 0 && (
         <>
-          <p className="small-label section-gap">Rooms you are in</p>
+          <p className="small-label section-gap">{t("oc.yourRooms")}</p>
           <div className="action-list compact-actions">
             {joinedRooms.map((room) => (
               <button key={room.id} onClick={() => onOpenRoom(room.id)}>
@@ -188,7 +195,11 @@ export function OpenChatLobby({
                 <span>
                   <strong>{room.name}</strong>
                   <small>
-                    {room.members.length}/{OPEN_CHAT_MAX_MEMBERS} members · code {room.code}
+                    {t("oc.roomMeta", {
+                      count: room.members.length,
+                      max: OPEN_CHAT_MAX_MEMBERS,
+                      code: room.code,
+                    })}
                   </small>
                 </span>
               </button>
@@ -199,10 +210,7 @@ export function OpenChatLobby({
 
       <div className="technical-note">
         <Lock size={16} />
-        <p>
-          Open Chat rooms are public to anyone holding the code. The room Owner relays traffic, so
-          they can see that a message was sent even though it is encrypted in transit.
-        </p>
+        <p>{t("oc.technical")}</p>
       </div>
     </Modal>
   );
@@ -218,6 +226,7 @@ export function OpenChatSettingsDialog({
   onCopy,
   onLeave,
   onDelete,
+  onRename,
 }: {
   room: OpenChatRoom;
   myMember: OpenChatMember | undefined;
@@ -226,7 +235,10 @@ export function OpenChatSettingsDialog({
   onCopy: Clipboard;
   onLeave: () => void;
   onDelete: () => void;
+  /** Renames this seat: a short nickname plus a stable four-digit tag. */
+  onRename: (nickname: string) => void;
 }) {
+  const t = useT();
   const isOwner = myMember?.role === "owner";
   const canModerate = isOwner || myMember?.role === "admin";
   const [name, setName] = useState(room.name);
@@ -234,6 +246,17 @@ export function OpenChatSettingsDialog({
   const [rules, setRules] = useState(room.rules);
   const [wordDraft, setWordDraft] = useState("");
   const [words, setWords] = useState<string[]>(room.bannedWords);
+  const [nicknameDraft, setNicknameDraft] = useState(myMember?.nickname ?? "");
+  const [nicknameError, setNicknameError] = useState("");
+  const previewNickname = sanitizeNickname(nicknameDraft) || "user1";
+  const previewHandle = openChatLabel(
+    { nickname: isValidNickname(previewNickname) ? previewNickname : "user1", tag: myMember?.tag ?? 0 },
+    myMember?.userNumber ?? 1
+  );
+
+  useEffect(() => {
+    setNicknameDraft(myMember?.nickname ?? "");
+  }, [myMember?.nickname, room.id]);
 
   useEffect(() => {
     setName(room.name);
@@ -260,19 +283,60 @@ export function OpenChatSettingsDialog({
 
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="openchat-settings-title">
-      <ModalHeader title={`${room.name} · settings`} subtitle={`Code ${room.code}`} onClose={onClose} />
+      <ModalHeader
+        title={t("oc.roomSettingsTitle", { name: room.name })}
+        subtitle={t("oc.codeSubtitle", { code: room.code })}
+        onClose={onClose}
+      />
 
       <div className="oc-code-row">
         <span className="oc-code-badge">{room.code}</span>
-        <button className="secondary-button small" onClick={() => onCopy(room.code, "Room code copied")}>
-          <Copy size={14} /> Copy code
+        <button className="secondary-button small" onClick={() => onCopy(room.code, t("toast.codeCopied"))}>
+          <Copy size={14} /> {t("common.copyCode")}
         </button>
+      </div>
+
+      <div className="oc-nickname-card">
+        <label className="field">
+          <span>{t("oc.nickname")}</span>
+          <input
+            className="text-input"
+            value={nicknameDraft}
+            maxLength={NICKNAME_MAX}
+            placeholder={t("oc.nickname")}
+            onChange={(event) => {
+              setNicknameDraft(event.target.value);
+              setNicknameError("");
+            }}
+            aria-invalid={!!nicknameError}
+          />
+        </label>
+        <div className="oc-nickname-row">
+          <span className="oc-handle-preview">{previewHandle}</span>
+          <button
+            className="secondary-button small"
+            onClick={() => {
+              const cleaned = sanitizeNickname(nicknameDraft);
+              if (!isValidNickname(cleaned)) {
+                setNicknameError(t("oc.nicknameInvalid"));
+                return;
+              }
+              onRename(cleaned);
+            }}
+          >
+            {t("common.save")}
+          </button>
+        </div>
+        <small className={nicknameError ? "field-hint danger-text" : "field-hint"}>
+          {nicknameError || t("oc.nicknameHint", { example: openChatLabel({ nickname: "user1", tag: 4821 }, 1) })}
+        </small>
+        <small className="field-hint">{t("oc.nicknameTag")}</small>
       </div>
 
       {canModerate ? (
         <>
           <label className="field-label" htmlFor="oc-edit-name">
-            Room name
+            {t("oc.roomName")}
           </label>
           <div className="field-shell">
             <input
@@ -287,7 +351,7 @@ export function OpenChatSettingsDialog({
           </div>
 
           <label className="field-label" htmlFor="oc-edit-topic">
-            Topic
+            {t("oc.topic")}
           </label>
           <div className="field-shell">
             <input
@@ -302,7 +366,7 @@ export function OpenChatSettingsDialog({
           </div>
 
           <label className="field-label" htmlFor="oc-edit-rules">
-            Room rules
+            {t("oc.rules")}
           </label>
           <div className="field-shell textarea-shell">
             <textarea
@@ -317,12 +381,9 @@ export function OpenChatSettingsDialog({
           </div>
 
           <p className="small-label section-gap">
-            Banned words · {words.length}/{MAX_BANNED_WORDS}
+            {t("oc.bannedWords")} · {words.length}/{MAX_BANNED_WORDS}
           </p>
-          <p className="settings-hint">
-            When a banned word is sent, only that word becomes <code>*****</code> — the rest of the
-            message is shown unchanged.
-          </p>
+          <p className="settings-hint">{t("oc.bannedWordsHint")}</p>
           <div className="oc-word-input">
             <input
               value={wordDraft}
@@ -333,21 +394,21 @@ export function OpenChatSettingsDialog({
                   addWords();
                 }
               }}
-              placeholder="Type a word and press Enter"
-              aria-label="Add a banned word"
+              placeholder={t("oc.addWordPlaceholder")}
+              aria-label={t("oc.addWord")}
             />
             <button className="secondary-button small" onClick={addWords} disabled={!wordDraft.trim()}>
-              <Plus size={14} /> Add
+              <Plus size={14} /> {t("oc.addWord")}
             </button>
           </div>
           <div className="oc-word-chips">
-            {words.length === 0 && <p className="empty-picker">No banned words yet.</p>}
+            {words.length === 0 && <p className="empty-picker">{t("oc.bannedWordsEmpty")}</p>}
             {words.map((word) => (
               <span key={word} className="oc-word-chip">
                 {word}
                 <button
                   onClick={() => setWords(words.filter((item) => item !== word))}
-                  aria-label={`Remove ${word}`}
+                  aria-label={t("oc.removeWord", { word })}
                 >
                   <X size={11} />
                 </button>
@@ -367,13 +428,13 @@ export function OpenChatSettingsDialog({
               })
             }
           >
-            <Check size={15} /> Save room settings
+            <Check size={15} /> {t("oc.saveSettings")}
           </button>
         </>
       ) : (
         <>
-          <p className="small-label">Room rules</p>
-          <p className="oc-rules-body">{room.rules || "The Owner has not written any rules yet."}</p>
+          <p className="small-label">{t("oc.rules")}</p>
+          <p className="oc-rules-body">{room.rules || t("oc.noRules")}</p>
         </>
       )}
 
@@ -381,16 +442,16 @@ export function OpenChatSettingsDialog({
         <button onClick={onLeave}>
           <DoorOpen size={18} />
           <span>
-            <strong>Leave room</strong>
-            <small>Your messages stay visible to the room.</small>
+            <strong>{t("oc.leaveRoom")}</strong>
+            <small>{t("oc.leaveHint")}</small>
           </span>
         </button>
         {isOwner && (
           <button className="danger-text" onClick={onDelete}>
             <Trash2 size={18} />
             <span>
-              <strong>Delete room</strong>
-              <small>Removes the room for everyone.</small>
+              <strong>{t("oc.deleteRoom")}</strong>
+              <small>{t("oc.deleteRoomHint")}</small>
             </span>
           </button>
         )}
@@ -416,6 +477,7 @@ export function OpenChatMembersDialog({
   onDemote: (memberId: string) => void;
   onKick: (memberId: string) => void;
 }) {
+  const t = useT();
   const [filter, setFilter] = useState("");
   const isOwner = myMember?.role === "owner";
   const admins = adminCount(room);
@@ -425,14 +487,24 @@ export function OpenChatMembersDialog({
     const query = filter.trim();
     const sorted = room.members.slice().sort((a, b) => a.userNumber - b.userNumber);
     if (!query) return sorted;
-    return sorted.filter((member) => String(member.userNumber).includes(query.replace(/^user:?\s*/i, "")));
+    const needle = query.replace(/^user:?\s*/i, "");
+    return sorted.filter(
+      (member) =>
+        String(member.userNumber).includes(needle) ||
+        seatLabel(member).toLowerCase().includes(query.toLowerCase())
+    );
   }, [room.members, filter]);
 
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="openchat-members-title">
       <ModalHeader
-        title="Members"
-        subtitle={`${room.members.length}/${OPEN_CHAT_MAX_MEMBERS} members · ${admins}/${OPEN_CHAT_MAX_ADMINS} administrators`}
+        title={t("oc.membersTitle")}
+        subtitle={t("oc.membersMeta", {
+          count: room.members.length,
+          max: OPEN_CHAT_MAX_MEMBERS,
+          admins,
+          adminMax: OPEN_CHAT_MAX_ADMINS,
+        })}
         onClose={onClose}
       />
 
@@ -441,21 +513,17 @@ export function OpenChatMembersDialog({
         <input
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
-          placeholder="Filter by user number"
-          aria-label="Filter members by number"
+          placeholder={t("oc.memberFilterPlaceholder")}
+          aria-label={t("oc.memberFilterAria")}
         />
       </div>
 
       {!isOwner && (
-        <p className="settings-hint">
-          Only the Owner can appoint or remove administrators. Administrators can set rules, filter
-          banned words, and remove members.
-        </p>
+        <p className="settings-hint">{t("oc.onlyOwnerPromote")}</p>
       )}
       {isOwner && !canPromoteMore && (
         <p className="settings-hint danger-text">
-          The administrator limit of {OPEN_CHAT_MAX_ADMINS} has been reached. Demote someone before
-          promoting another member.
+          {t("oc.adminLimitReached", { count: OPEN_CHAT_MAX_ADMINS })}
         </p>
       )}
 
@@ -468,20 +536,20 @@ export function OpenChatMembersDialog({
               <span className={`oc-number ${member.role}`}>{member.userNumber}</span>
               <span className="oc-member-copy">
                 <strong>
-                  {anonymousLabel(member.userNumber)}
-                  {isMe && <em className="oc-you">you</em>}
+                  {seatLabel(member)}
+                  {isMe && <em className="oc-you">{t("common.you")}</em>}
                 </strong>
                 <small>
                   {isRoomOwner ? (
                     <>
-                      <Crown size={11} /> Owner
+                      <Crown size={11} /> {t("common.owner")}
                     </>
                   ) : member.role === "admin" ? (
                     <>
-                      <Shield size={11} /> Administrator
+                      <Shield size={11} /> {t("common.administrator")}
                     </>
                   ) : (
-                    "Member"
+                    t("common.member")
                   )}
                 </small>
               </span>
@@ -490,32 +558,35 @@ export function OpenChatMembersDialog({
                   {member.role === "admin" ? (
                     <button
                       className="icon-button tiny"
+                      data-action="demote"
                       onClick={() => onDemote(member.id)}
-                      title="Remove administrator"
-                      aria-label={`Demote ${anonymousLabel(member.userNumber)}`}
+                      title={t("oc.demote")}
+                      aria-label={t("oc.demoteAria", { name: seatLabel(member) })}
                     >
                       <ShieldOff size={14} />
                     </button>
                   ) : (
                     <button
                       className="icon-button tiny"
+                      data-action="promote"
                       disabled={!canPromoteMore}
                       onClick={() => onPromote(member.id)}
                       title={
                         canPromoteMore
-                          ? "Make administrator"
-                          : `Administrator limit of ${OPEN_CHAT_MAX_ADMINS} reached`
+                          ? t("oc.promote")
+                          : t("oc.promoteLimitTitle", { count: OPEN_CHAT_MAX_ADMINS })
                       }
-                      aria-label={`Promote ${anonymousLabel(member.userNumber)}`}
+                      aria-label={t("oc.promoteAria", { name: seatLabel(member) })}
                     >
                       <Shield size={14} />
                     </button>
                   )}
                   <button
                     className="icon-button tiny danger-icon"
+                    data-action="kick"
                     onClick={() => onKick(member.id)}
-                    title="Remove from room"
-                    aria-label={`Remove ${anonymousLabel(member.userNumber)}`}
+                    title={t("oc.kick")}
+                    aria-label={t("oc.kickAria", { name: seatLabel(member) })}
                   >
                     <X size={14} />
                   </button>
@@ -524,15 +595,12 @@ export function OpenChatMembersDialog({
             </div>
           );
         })}
-        {visible.length === 0 && <p className="empty-picker">No member with that number.</p>}
+        {visible.length === 0 && <p className="empty-picker">{t("oc.memberSearchEmpty")}</p>}
       </div>
 
       <div className="technical-note">
         <AlertTriangle size={16} />
-        <p>
-          Open Chat is anonymous: you cannot see anyone’s nickname or profile here, and they cannot
-          see yours. Numbers are assigned per room and are not tied to your identity.
-        </p>
+        <p>{t("oc.anonymityNoteFull")}</p>
       </div>
     </Modal>
   );
@@ -541,12 +609,13 @@ export function OpenChatMembersDialog({
 /* ---------------------------------- rules --------------------------------- */
 
 export function OpenChatRulesDialog({ room, onClose }: { room: OpenChatRoom; onClose: () => void }) {
+  const t = useT();
   return (
     <Modal onClose={onClose} className="small-modal" labelledBy="openchat-rules-title">
-      <ModalHeader title="Room rules" subtitle={room.name} onClose={onClose} />
-      <p className="oc-rules-body">{room.rules || "The Owner has not written any rules yet."}</p>
+      <ModalHeader title={t("oc.rulesTitle")} subtitle={room.name} onClose={onClose} />
+      <p className="oc-rules-body">{room.rules || t("oc.noRules")}</p>
       <button className="secondary-button wide" onClick={onClose}>
-        I understand
+        {t("oc.understood")}
       </button>
     </Modal>
   );
@@ -565,31 +634,32 @@ export function OpenChatDiscoverDialog({
   onNewRoom: () => void;
   onRefresh: () => void;
 }) {
+  const t = useT();
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="openchat-discover-title">
       <ModalHeader
-        title="Open Chat"
-        subtitle="Create a room, or join one with a code."
+        title={t("oc.title")}
+        subtitle={t("oc.discoverSubtitle")}
         onClose={onClose}
       />
       <div className="action-list">
         <button onClick={onNewRoom}>
           <Plus size={18} />
           <span>
-            <strong>Create a room</strong>
-            <small>You become the Owner and can appoint {OPEN_CHAT_MAX_ADMINS} administrators.</small>
+            <strong>{t("oc.createTab")}</strong>
+            <small>{t("oc.newRoomHint", { count: OPEN_CHAT_MAX_ADMINS })}</small>
           </span>
         </button>
         <button onClick={onRefresh}>
           <RefreshCw size={18} />
           <span>
-            <strong>Reconnect rooms</strong>
-            <small>Re-announce yourself to rooms you have joined.</small>
+            <strong>{t("oc.reconnect")}</strong>
+            <small>{t("oc.reconnectHint")}</small>
           </span>
         </button>
       </div>
       {activeRoomIds.length === 0 && (
-        <p className="empty-picker">You have not joined any Open Chat rooms yet.</p>
+        <p className="empty-picker">{t("oc.noRoomsJoined")}</p>
       )}
     </Modal>
   );

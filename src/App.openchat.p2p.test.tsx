@@ -267,7 +267,7 @@ beforeEach(() => {
 });
 
 describe("Open Chat — member side", () => {
-  it("joins with a code, receives a seat and shows itself as User: 2", async () => {
+  it("joins with a code, receives a seat and shows itself as user2#NNNN", async () => {
     await onboard("guest", true);
     const code = "ABC123";
     fakeHostFor(code);
@@ -278,7 +278,7 @@ describe("Open Chat — member side", () => {
     await click(find("Join room"));
     await settle(20);
     const composer = document.querySelector(".composer input") as HTMLInputElement;
-    expect(composer.placeholder).toBe("Message as User: 2");
+    expect(composer.placeholder).toMatch(/^Message as user2#\d{4}$/);
     expect(document.body.textContent).toContain("Scripted Room");
     // Anonymity: no nickname appears inside the room itself.
     const roomText = [
@@ -387,7 +387,7 @@ describe("Open Chat — member side", () => {
 });
 
 describe("Open Chat — host side", () => {
-  it("seats a joining peer as User: 2 and never shows a nickname", async () => {
+  it("seats a joining peer as user2#NNNN and never shows the account nickname", async () => {
     await onboard("owner", true);
     await click(find("Create or join a room"));
     await type(document.getElementById("oc-name") as HTMLInputElement, "Hosted Room");
@@ -423,7 +423,7 @@ describe("Open Chat — host side", () => {
       (row.textContent ?? "").replace(/\s+/g, " ").trim()
     );
     expect(rows).toHaveLength(2);
-    expect(rows.join(" | ")).toContain("User: 2");
+    expect(rows.join(" | ")).toMatch(/user2#\d{4}/);
     expect(rows.join(" | ")).not.toContain("guest");
   }, 30000);
 
@@ -449,7 +449,7 @@ describe("Open Chat — host side", () => {
 
     await click(document.querySelector('[aria-label="Members"]'));
     await settle();
-    const kick = document.querySelector<HTMLButtonElement>('[aria-label^="Remove User"]');
+    const kick = document.querySelector<HTMLButtonElement>('.oc-member-row [data-action="kick"]');
     await click(kick);
     await settle();
     expect(document.querySelectorAll(".oc-member-row")).toHaveLength(1);
@@ -501,7 +501,9 @@ describe("Open Chat — host side", () => {
     await settle();
 
     const promote = () =>
-      Array.from(document.querySelectorAll<HTMLButtonElement>('.oc-member-actions [aria-label^="Promote"]'));
+      Array.from(
+        document.querySelectorAll<HTMLButtonElement>('.oc-member-actions [data-action="promote"]')
+      );
 
     for (let i = 0; i < 30; i += 1) {
       const target = promote()[0];
@@ -517,7 +519,7 @@ describe("Open Chat — host side", () => {
     expect(roles.filter((role) => role === "Administrator")).toHaveLength(30);
     // Remaining members keep their Promote control, but it is disabled by the cap.
     const stillPromotable = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('[aria-label^="Promote"]')
+      document.querySelectorAll<HTMLButtonElement>('[data-action="promote"]')
     );
     expect(stillPromotable.length).toBeGreaterThan(0);
     expect(stillPromotable.every((button) => button.disabled)).toBe(true);

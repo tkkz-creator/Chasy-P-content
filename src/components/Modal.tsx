@@ -2,6 +2,7 @@ import { useEffect, useId, useRef } from "react";
 import type { ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { X } from "lucide-react";
+import { useT } from "../i18n/I18nProvider";
 
 /**
  * Shared modal shell.
@@ -97,6 +98,7 @@ export function ModalHeader({
   subtitle?: string;
   onClose: () => void;
 }) {
+  const t = useT();
   const titleId = useId();
   return (
     <div className="modal-header">
@@ -104,7 +106,7 @@ export function ModalHeader({
         <h2 id={titleId}>{title}</h2>
         {subtitle && <p>{subtitle}</p>}
       </div>
-      <button className="icon-button" onClick={onClose} aria-label="Close">
+      <button className="icon-button" onClick={onClose} aria-label={t("common.close")}>
         <X size={19} />
       </button>
     </div>

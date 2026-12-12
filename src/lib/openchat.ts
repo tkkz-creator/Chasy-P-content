@@ -6,6 +6,8 @@
  * anonymous naming, ownership transfer) can be unit-tested without a browser.
  */
 
+import { openChatLabel } from "./nickname";
+
 export const OPEN_CHAT_MAX_MEMBERS = 500;
 export const OPEN_CHAT_MAX_ADMINS = 30;
 export const OPEN_CHAT_MAX_ROOMS_PER_USER = 5;
@@ -31,9 +33,16 @@ export type OpenChatMember = {
   id: string;
   peerId: string;
   role: OpenChatRole;
-  /** Assigned display number, e.g. 1 for "User: 1". */
+  /** Assigned display number, e.g. 1 for "user1". */
   userNumber: number;
   joinedAt: number;
+  /**
+   * Member-chosen short nickname. Never the Chasy P account name: Open Chat
+   * stays anonymous, this is only an in-room handle.
+   */
+  nickname?: string;
+  /** Four-digit discriminator so `user1#4821` stays unique inside a room. */
+  tag?: number;
 };
 
 export type OpenChatRoom = {
@@ -56,12 +65,30 @@ export type OpenChatMembership = {
   userNumber: number;
   code: string;
   joinedAt: number;
+  /** This seat's handle, persisted so the tag never changes while in a room. */
+  nickname?: string;
+  tag?: number;
 };
 
-/** "User: 1" */
+/** "User: 1" — kept for compatibility; prefer `seatLabel`. */
 export function anonymousLabel(userNumber: number): string {
   const n = Number.isFinite(userNumber) && userNumber > 0 ? Math.floor(userNumber) : 1;
   return `User: ${n}`;
+}
+
+/**
+ * Display name for a seat: `user1#4821` once a handle is known, otherwise the
+ * plain `user1` default. Never reveals the account nickname.
+ */
+export function seatLabel(
+  member: { userNumber: number; nickname?: string; tag?: number } | null | undefined,
+  fallbackNumber = 1
+): string {
+  const number = member?.userNumber ?? fallbackNumber;
+  return openChatLabel(
+    member && member.nickname ? { nickname: member.nickname, tag: member.tag ?? 0 } : null,
+    number
+  );
 }
 
 /** Lowest unused positive integer, so numbers stay compact as people leave. */

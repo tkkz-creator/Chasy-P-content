@@ -20,7 +20,15 @@ import type { OpenChatMessage } from "./openchatState";
 
 export const OPEN_CHAT_PEER_PREFIX = "chsyp-oc-";
 
-export type OpenChatSeat = { id: string; peerId: string; userNumber: number; joinedAt: number };
+export type OpenChatSeat = {
+  id: string;
+  peerId: string;
+  userNumber: number;
+  joinedAt: number;
+  /** In-room handle: short nickname plus a four-digit discriminator. */
+  nickname?: string;
+  tag?: number;
+};
 
 export type OpenChatPacket =
   | {
@@ -30,6 +38,8 @@ export type OpenChatPacket =
       memberId: string;
       peerId: string;
       userNumber: number;
+      nickname?: string;
+      tag?: number;
     }
   | {
       type: "oc-welcome";

@@ -6,7 +6,7 @@
  * that users must re-acknowledge.
  */
 
-export const TERMS_VERSION = 1;
+export const TERMS_VERSION = 2;
 
 const TERMS_KEY = "chsyp-terms-v1";
 

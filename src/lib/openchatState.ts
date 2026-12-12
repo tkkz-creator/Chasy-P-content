@@ -17,6 +17,7 @@ import {
   type OpenChatRole,
 } from "./openchat";
 import { sanitizeRemoteRoom } from "./openchatRemote";
+import { normalizeHandle } from "./nickname";
 
 export type OpenChatMessageKind = "text" | "system";
 
@@ -27,6 +28,12 @@ export type OpenChatMessage = {
   seatId: string;
   /** Anonymous number of the author; 0 for system notices. */
   userNumber: number;
+  /**
+   * Author handle as shown in the room (`user1#4821`). Stored with the message
+   * so history keeps the name the author had when they sent it; never the
+   * Chasy P account nickname.
+   */
+  senderName?: string;
   text: string;
   kind: OpenChatMessageKind;
   sentAt: number;
@@ -36,7 +43,10 @@ export type OpenChatState = {
   /** Rooms this account has joined, keyed by room id. */
   rooms: Record<string, OpenChatRoom>;
   /** This account's seat in each room, keyed by room id. */
-  membership: Record<string, { memberId: string; userNumber: number; peerId: string }>;
+  membership: Record<
+    string,
+    { memberId: string; userNumber: number; peerId: string; nickname?: string; tag?: number }
+  >;
   /** Message history per room (bounded). */
   messages: Record<string, OpenChatMessage[]>;
   /** Last time this seat sent, for slow mode. */
@@ -75,12 +85,15 @@ function normalizeMember(value: unknown): OpenChatMember | null {
   const peerId = text(record.peerId, 80);
   const userNumber = num(record.userNumber);
   if (!id || !peerId || !userNumber) return null;
+  const handle = normalizeHandle({ nickname: record.nickname, tag: record.tag }, userNumber, peerId);
   return {
     id,
     peerId,
     role: normalizeRole(record.role),
     userNumber,
     joinedAt: num(record.joinedAt),
+    nickname: handle.nickname,
+    tag: handle.tag,
   };
 }
 
@@ -150,6 +163,7 @@ export function normalizeMessage(value: unknown): OpenChatMessage | null {
     roomId,
     seatId: text(record.seatId, 80),
     userNumber: num(record.userNumber),
+    senderName: text(record.senderName, 40) || undefined,
     text: text(record.text, 2000),
     kind,
     sentAt: num(record.sentAt),
@@ -186,10 +200,18 @@ export function normalizeOpenChatState(input: unknown): OpenChatState {
       const item = value as Record<string, unknown>;
       const memberId = text(item.memberId, 80);
       if (!memberId) return;
+      const userNumber = num(item.userNumber);
+      const handle = normalizeHandle(
+        { nickname: item.nickname, tag: item.tag },
+        userNumber,
+        text(item.peerId, 80) || memberId
+      );
       base.membership[key] = {
         memberId,
-        userNumber: num(item.userNumber),
+        userNumber,
         peerId: text(item.peerId, 80),
+        nickname: handle.nickname,
+        tag: handle.tag,
       };
     });
   }
