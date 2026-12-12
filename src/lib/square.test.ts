@@ -12,6 +12,8 @@ import {
   mergeSquarePosts,
   normalizeSquarePost,
   noteRelay,
+  gateFor,
+  canCarry,
   queueSquarePosts,
   relayCopy,
   senderHash,
@@ -184,5 +186,38 @@ describe("threading", () => {
   it("keeps a reply whose parent has aged out visible", () => {
     const { roots } = threadsFrom([post({ id: "r", kind: "reply", replyTo: "gone" })]);
     expect(roots.map((item) => item.id)).toEqual(["r"]);
+  });
+});
+
+describe("regressions", () => {
+  it("lets a device hand on the first post it has accepted", () => {
+    // Ingest opens the relay slot; before that fix every fresh post had a copy
+    // count of 0 >= 4 ... no: it was `shouldRelay` on a missing counter.
+    const relay = gateFor(emptySquareRelay(), ["p1"]);
+    expect(canCarry(relay, "p1")).toBe(true);
+    expect(shouldRelay(post({ id: "p1", hops: 0 }), relay)).toBe(true);
+  });
+
+  it("stops carrying once the copy budget is spent", () => {
+    let relay = gateFor(emptySquareRelay(), ["p1"]);
+    for (let index = 0; index < 4; index += 1) relay = noteRelay(relay, "p1");
+    expect(canCarry(relay, "p1")).toBe(false);
+    expect(shouldRelay(post({ id: "p1", hops: 0 }), relay)).toBe(false);
+  });
+
+  it("drains everything the inbox holds instead of a fixed slice", () => {
+    const many = Array.from({ length: 250 }, (_, index) => post({ id: `q${index}`, sentAt: index }));
+    const relay = queueSquarePosts(emptySquareRelay(), many);
+    const drained = drainInbox(relay);
+    // The old fixed slice of 200 left 50 posts stranded in the inbox for good.
+    expect(drained.posts).toHaveLength(250);
+    expect(drained.relay.inbox).toHaveLength(0);
+  });
+
+  it("keeps the newest messages when the inbox overflows", () => {
+    const many = Array.from({ length: 700 }, (_, index) => post({ id: `q${index}`, sentAt: index }));
+    const relay = queueSquarePosts(emptySquareRelay(), many);
+    expect(relay.inbox).toHaveLength(600);
+    expect(relay.inbox.at(-1)!.id).toBe("q699");
   });
 });

@@ -625,3 +625,43 @@ describe("Public Square relay — pause and resume", () => {
     expect(inList).toHaveLength(1);
   }, 30000);
 });
+
+describe("Open Chat — spoofing", () => {
+  it("ignores a message that claims another member's seat", async () => {
+    await onboard("victim", true);
+    const code = "SPF001";
+    const host = fakeHostFor(code);
+    await click(find("Create or join a room"));
+    await click(find("Join with a code"));
+    await type(document.getElementById("oc-code") as HTMLInputElement, code);
+    await click(find("Join room"));
+    await settle(20);
+
+    const conn = (host.host._connections.get(host.host.id) ?? [])[0];
+    expect(conn, "the joiner should be connected to the host").toBeTruthy();
+
+    // The attacker (the host peer) posts as the *host* seat — allowed — and then
+    // as a seat that is not its own — which must be dropped.
+    await act(async () => {
+      conn.emit("data", {
+        from: "host",
+        packet: {
+          type: "oc-msg",
+          roomCode: code,
+          message: {
+            id: "spoof-1",
+            roomId: code,
+            seatId: "ghost-seat",
+            userNumber: 9,
+            senderName: "host#0001",
+            text: "I am somebody else",
+            kind: "text",
+            sentAt: Date.now(),
+          },
+        },
+      });
+    });
+    await settle(4);
+    expect(document.querySelector(".oc-feed")?.textContent ?? "").not.toContain("I am somebody else");
+  }, 30000);
+});
