@@ -4162,11 +4162,7 @@ function App() {
   };
 
   /** Records Terms acceptance for a brand-new identity at creation time. */
-  const recordTermsFor = (accountId: string) => {
-    const next = acceptTerms(loadTerms().records, accountId);
-    setTerms(next);
-    saveTerms(next);
-  };
+
 
   /** Records Terms acceptance for a brand-new identity at creation time. */
   const recordTermsFor = (accountId: string) => {
