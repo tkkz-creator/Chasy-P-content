@@ -4,6 +4,7 @@ import {
   OPEN_CHAT_MESSAGE_LIMIT,
   appendOpenMessage,
   normalizeMessage,
+  normalizeOpenChatMessage,
   normalizeOpenChatState,
   normalizeRoom,
   type OpenChatMessage,
@@ -187,5 +188,44 @@ describe("normalizeOpenChatState", () => {
     expect(Object.keys(state.membership)).toEqual(["room-1"]);
     expect(state.messages["room-1"]).toHaveLength(1);
     expect(state.bans["room-1"]).toEqual(["peer-9"]);
+  });
+});
+
+describe("normalizeOpenChatMessage (wire input)", () => {
+  it("rejects anything without an id", () => {
+    expect(normalizeOpenChatMessage(null, "ABC123")).toBeNull();
+    expect(normalizeOpenChatMessage({ text: "hi" }, "ABC123")).toBeNull();
+  });
+
+  it("clamps text, keeps the room id and repairs a bad timestamp", () => {
+    const message = normalizeOpenChatMessage(
+      { id: "m1", text: "x".repeat(5000), sentAt: Number.NaN, roomId: "OTHER" },
+      "ABC123"
+    )!;
+    expect(message.text).toHaveLength(2000);
+    expect(message.roomId).toBe("OTHER");
+    expect(Number.isFinite(message.sentAt)).toBe(true);
+  });
+
+  it("coerces a nested reply snapshot instead of trusting it", () => {
+    const message = normalizeOpenChatMessage(
+      {
+        id: "m2",
+        text: "quote me",
+        replyTo: "m1",
+        replyPreview: { senderName: { evil: true }, text: 42 },
+      },
+      "ABC123"
+    )!;
+    expect(message.replyTo).toBe("m1");
+    expect(message.replyPreview).toBeUndefined();
+  });
+
+  it("keeps a usable reply snapshot", () => {
+    const message = normalizeOpenChatMessage(
+      { id: "m3", text: "ok", replyPreview: { senderName: "user2#1234", text: "hello" } },
+      "ABC123"
+    )!;
+    expect(message.replyPreview).toEqual({ senderName: "user2#1234", text: "hello" });
   });
 });

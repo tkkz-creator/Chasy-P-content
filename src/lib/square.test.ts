@@ -1,148 +1,223 @@
 import { describe, expect, it } from "vitest";
 import {
-  SQUARE_PAGE_SIZE,
+  SQUARE_MAX_HOPS,
+  SQUARE_MAX_RELAY_COPIES,
+  SQUARE_MESSAGE_LIMIT,
   SQUARE_POST_MAX,
-  SQUARE_ROOM_CODE,
-  buildInsertUrl,
-  buildReadUrl,
-  isSquareConfigured,
-  normalizeSquareUrl,
-  rowToPost,
+  SQUARE_ROOM_ID,
+  bucketRelayActive,
+  drainInbox,
+  emptySquareRelay,
+  markSeen,
+  mergeSquarePosts,
+  normalizeSquarePost,
+  noteRelay,
+  gateFor,
+  canCarry,
+  queueSquarePosts,
+  relayCopy,
   senderHash,
+  shouldRelay,
   squareHandle,
-  squareHeaders,
   threadsFrom,
   type SquarePost,
 } from "./square";
 
-const config = { url: "https://demo.supabase.co/", anonKey: " anon-key " };
-
-const post = (over: Partial<SquarePost>): SquarePost => ({
+const post = (over: Partial<SquarePost> = {}): SquarePost => ({
   id: "p1",
-  roomCode: SQUARE_ROOM_CODE,
   kind: "post",
   nickname: "user1",
   tag: "4821",
   body: "hello",
   replyTo: null,
   senderHash: "abc",
-  clientId: "c1",
-  createdAt: "2026-01-01T00:00:00.000Z",
+  sentAt: 1000,
+  hops: 0,
   ...over,
 });
 
-describe("square configuration", () => {
-  it("normalises a pasted project url", () => {
-    expect(normalizeSquareUrl(" https://demo.supabase.co/ ")).toBe("https://demo.supabase.co");
-    expect(normalizeSquareUrl("demo.supabase.co")).toBe("https://demo.supabase.co");
-    expect(normalizeSquareUrl("")).toBe("");
-    // Plain http is refused: the anon key would travel in clear text.
-    expect(normalizeSquareUrl("http://demo.supabase.co")).toBe("");
-    expect(normalizeSquareUrl("ftp://demo.supabase.co")).toBe("");
+describe("square handles", () => {
+  it("formats nickname#tag", () => {
+    expect(squareHandle({ nickname: "user1", tag: "4821" })).toBe("user1#4821");
+    expect(squareHandle(null)).toBe("");
   });
 
-  it("treats a half-filled config as off", () => {
-    expect(isSquareConfigured(null)).toBe(false);
-    expect(isSquareConfigured({ url: "", anonKey: "" })).toBe(false);
-    expect(isSquareConfigured({ url: "demo.supabase.co", anonKey: "" })).toBe(false);
-    expect(isSquareConfigured({ url: "", anonKey: "anon-key" })).toBe(false);
-    expect(isSquareConfigured(config)).toBe(true);
-  });
-
-  it("trims the key out of headers", () => {
-    const headers = squareHeaders(config);
-    expect(headers.apikey).toBe("anon-key");
-    expect(headers.Authorization).toBe("Bearer anon-key");
-  });
-
-  it("builds bounded, filtered read urls", () => {
-    const url = buildReadUrl(config);
-    expect(url.startsWith("https://demo.supabase.co/rest/v1/chasyp?")).toBe(true);
-    expect(url).toContain(`room_code=eq.${SQUARE_ROOM_CODE}`);
-    expect(url).toContain("deleted_at=is.null");
-    expect(url).toContain(`limit=${SQUARE_PAGE_SIZE}`);
-    expect(url).toContain("order=created_at.asc");
-  });
-
-  it("asks for the inserted row back and dedupes on client_id", () => {
-    const url = buildInsertUrl(config);
-    expect(url).toContain("on_conflict=client_id");
-    expect(url).toContain("select=");
+  it("hashes senders without leaking the input", () => {
+    expect(senderHash("account-1")).toBe(senderHash("account-1"));
+    expect(senderHash("account-1")).not.toBe(senderHash("account-2"));
+    expect(senderHash("account-1")).not.toContain("account");
   });
 });
 
-describe("square rows", () => {
-  it("maps a row to a post", () => {
-    const mapped = rowToPost({
-      id: "abc",
-      room_code: SQUARE_ROOM_CODE,
-      kind: "reply",
-      nickname: "user9",
-      tag: "1234",
-      body: "hi there",
-      reply_to: "parent",
-      sender_hash: "h",
-      client_id: "c1",
-      created_at: "2026-02-02T00:00:00.000Z",
-    });
-    expect(mapped).toMatchObject({ id: "abc", kind: "reply", replyTo: "parent", tag: "1234" });
+describe("post normalisation", () => {
+  it("keeps a well-formed post", () => {
+    expect(normalizeSquarePost(post())).toMatchObject({ id: "p1", body: "hello", hops: 0 });
   });
 
-  it("drops deleted, empty and malformed rows", () => {
-    expect(rowToPost({ body: "x", client_id: "c", deleted_at: "2026-01-01T00:00:00Z" })).toBeNull();
-    expect(rowToPost({ body: "", client_id: "c" })).toBeNull();
-    expect(rowToPost({ body: "x" })).toBeNull();
-    expect(rowToPost({})).toBeNull();
+  it("rejects posts without an id or body", () => {
+    expect(normalizeSquarePost(null)).toBeNull();
+    expect(normalizeSquarePost({ body: "x" })).toBeNull();
+    expect(normalizeSquarePost({ id: "a", body: "   " })).toBeNull();
+    expect(normalizeSquarePost("nope")).toBeNull();
   });
 
-  it("clamps hostile values instead of trusting them", () => {
-    const mapped = rowToPost({
-      body: "x".repeat(SQUARE_POST_MAX + 100),
-      client_id: "c",
-      nickname: "n".repeat(40),
+  it("clamps hostile values", () => {
+    const mapped = normalizeSquarePost({
+      id: "a",
+      body: "x".repeat(SQUARE_POST_MAX + 50),
+      nickname: "<script>",
       tag: "12ab34",
-      kind: "weird",
+      hops: 99,
+      sentAt: Number.NaN,
+      replyTo: 42,
     })!;
     expect(mapped.body).toHaveLength(SQUARE_POST_MAX);
-    expect(mapped.nickname).toHaveLength(12);
+    expect(mapped.nickname).toBe("user");
     expect(mapped.tag).toBe("1234");
-    expect(mapped.kind).toBe("post");
+    expect(mapped.hops).toBe(SQUARE_MAX_HOPS);
+    expect(mapped.replyTo).toBeNull();
+    expect(Number.isFinite(mapped.sentAt)).toBe(true);
   });
 
-  it("falls back when the nickname contains unsafe characters", () => {
-    expect(rowToPost({ body: "x", client_id: "c", nickname: "<script>" })!.nickname).toBe("user");
+  it("treats a post with a parent as a reply", () => {
+    expect(normalizeSquarePost(post({ replyTo: "parent" }))!.kind).toBe("reply");
+  });
+});
+
+describe("history", () => {
+  it("de-duplicates by id and keeps the author's copy", () => {
+    const merged = mergeSquarePosts(
+      [post({ body: "original" })],
+      [post({ body: "later copy", hops: 2 })]
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0].body).toBe("original");
   });
 
-  it("formats a handle", () => {
-    expect(squareHandle({ nickname: "user1", tag: "4821" })).toBe("user1#4821");
+  it("orders by send time", () => {
+    const merged = mergeSquarePosts([], [
+      post({ id: "b", sentAt: 2 }),
+      post({ id: "a", sentAt: 1 }),
+    ]);
+    expect(merged.map((item) => item.id)).toEqual(["a", "b"]);
+  });
+
+  it("shows at most 500 entries and drops the oldest", () => {
+    const many = Array.from({ length: SQUARE_MESSAGE_LIMIT + 40 }, (_, index) =>
+      post({ id: `p${index}`, sentAt: index })
+    );
+    const merged = mergeSquarePosts([], many);
+    expect(merged).toHaveLength(SQUARE_MESSAGE_LIMIT);
+    // The first 40 (oldest) are gone; the newest survives.
+    expect(merged[0].id).toBe("p40");
+    expect(merged.at(-1)!.id).toBe(`p${SQUARE_MESSAGE_LIMIT + 39}`);
+  });
+
+  it("respects a custom limit", () => {
+    const merged = mergeSquarePosts([], [post({ id: "a" }), post({ id: "b", sentAt: 2000 })], 1);
+    expect(merged.map((item) => item.id)).toEqual(["b"]);
+  });
+});
+
+describe("bucket relay", () => {
+  it("only relays while the square is the visible conversation", () => {
+    expect(
+      bucketRelayActive({ squareOpen: true, visible: true, activeConversationId: SQUARE_ROOM_ID })
+    ).toBe(true);
+    expect(
+      bucketRelayActive({ squareOpen: true, visible: true, activeConversationId: "friend:1" })
+    ).toBe(false);
+    expect(
+      bucketRelayActive({ squareOpen: false, visible: true, activeConversationId: SQUARE_ROOM_ID })
+    ).toBe(false);
+    expect(
+      bucketRelayActive({ squareOpen: true, visible: false, activeConversationId: SQUARE_ROOM_ID })
+    ).toBe(false);
+  });
+
+  it("stops at the hop limit", () => {
+    const relay = emptySquareRelay();
+    expect(shouldRelay(post({ hops: SQUARE_MAX_HOPS - 1 }), relay)).toBe(true);
+    expect(shouldRelay(post({ hops: SQUARE_MAX_HOPS }), relay)).toBe(false);
+  });
+
+  it("increments hops on each hand-off", () => {
+    expect(relayCopy(post({ hops: 1 })).hops).toBe(2);
+  });
+
+  it("stops after the copy budget is spent", () => {
+    let relay = emptySquareRelay();
+    for (let index = 0; index < SQUARE_MAX_RELAY_COPIES; index += 1) {
+      expect(shouldRelay(post(), relay)).toBe(true);
+      relay = noteRelay(relay, "p1");
+    }
+    expect(shouldRelay(post(), relay)).toBe(false);
+  });
+
+  it("buffers posts while the square is closed and drains them later", () => {
+    let relay = queueSquarePosts(emptySquareRelay(), [post({ id: "a" }), post({ id: "b" })]);
+    // Repeats are ignored.
+    relay = queueSquarePosts(relay, [post({ id: "a" })]);
+    expect(relay.inbox.map((item) => item.id)).toEqual(["a", "b"]);
+
+    const drained = drainInbox(relay);
+    expect(drained.posts.map((item) => item.id)).toEqual(["a", "b"]);
+    expect(drained.relay.inbox).toHaveLength(0);
+  });
+
+  it("never buffers a post it has already handled", () => {
+    const relay = queueSquarePosts(markSeen(emptySquareRelay(), ["a"]), [post({ id: "a" })]);
+    expect(relay.inbox).toHaveLength(0);
   });
 });
 
 describe("threading", () => {
   it("groups replies under their parent and keeps roots newest first", () => {
-    const posts = [
-      post({ id: "a", createdAt: "2026-01-01T00:00:00.000Z" }),
-      post({ id: "b", createdAt: "2026-01-02T00:00:00.000Z" }),
-      post({ id: "r1", kind: "reply", replyTo: "a", createdAt: "2026-01-03T00:00:00.000Z" }),
-      post({ id: "r2", kind: "reply", replyTo: "a", createdAt: "2026-01-04T00:00:00.000Z" }),
-    ];
-    const { roots, replies } = threadsFrom(posts);
+    const { roots, replies } = threadsFrom([
+      post({ id: "a", sentAt: 1 }),
+      post({ id: "b", sentAt: 2 }),
+      post({ id: "r1", kind: "reply", replyTo: "a", sentAt: 3 }),
+      post({ id: "r2", kind: "reply", replyTo: "a", sentAt: 4 }),
+    ]);
     expect(roots.map((item) => item.id)).toEqual(["b", "a"]);
     expect(replies.a.map((item) => item.id)).toEqual(["r1", "r2"]);
-    expect(replies.b).toBeUndefined();
   });
 
-  it("drops replies whose parent is not on the page", () => {
-    const { roots, replies } = threadsFrom([post({ id: "r", kind: "reply", replyTo: "gone" })]);
-    expect(roots).toHaveLength(0);
-    expect(replies).toEqual({});
+  it("keeps a reply whose parent has aged out visible", () => {
+    const { roots } = threadsFrom([post({ id: "r", kind: "reply", replyTo: "gone" })]);
+    expect(roots.map((item) => item.id)).toEqual(["r"]);
   });
 });
 
-describe("sender hash", () => {
-  it("is stable and hides the input", () => {
-    expect(senderHash("account-1")).toBe(senderHash("account-1"));
-    expect(senderHash("account-1")).not.toBe(senderHash("account-2"));
-    expect(senderHash("account-1")).not.toContain("account");
+describe("regressions", () => {
+  it("lets a device hand on the first post it has accepted", () => {
+    // Ingest opens the relay slot; before that fix every fresh post had a copy
+    // count of 0 >= 4 ... no: it was `shouldRelay` on a missing counter.
+    const relay = gateFor(emptySquareRelay(), ["p1"]);
+    expect(canCarry(relay, "p1")).toBe(true);
+    expect(shouldRelay(post({ id: "p1", hops: 0 }), relay)).toBe(true);
+  });
+
+  it("stops carrying once the copy budget is spent", () => {
+    let relay = gateFor(emptySquareRelay(), ["p1"]);
+    for (let index = 0; index < 4; index += 1) relay = noteRelay(relay, "p1");
+    expect(canCarry(relay, "p1")).toBe(false);
+    expect(shouldRelay(post({ id: "p1", hops: 0 }), relay)).toBe(false);
+  });
+
+  it("drains everything the inbox holds instead of a fixed slice", () => {
+    const many = Array.from({ length: 250 }, (_, index) => post({ id: `q${index}`, sentAt: index }));
+    const relay = queueSquarePosts(emptySquareRelay(), many);
+    const drained = drainInbox(relay);
+    // The old fixed slice of 200 left 50 posts stranded in the inbox for good.
+    expect(drained.posts).toHaveLength(250);
+    expect(drained.relay.inbox).toHaveLength(0);
+  });
+
+  it("keeps the newest messages when the inbox overflows", () => {
+    const many = Array.from({ length: 700 }, (_, index) => post({ id: `q${index}`, sentAt: index }));
+    const relay = queueSquarePosts(emptySquareRelay(), many);
+    expect(relay.inbox).toHaveLength(600);
+    expect(relay.inbox.at(-1)!.id).toBe("q699");
   });
 });

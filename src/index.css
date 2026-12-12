@@ -318,6 +318,7 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 .message-bubble { position: relative; display: flex; max-width: min(540px, 76%); flex-direction: column; padding: 9px 12px 6px; border: 1px solid var(--bubble-in-border); border-radius: 6px 17px 17px 17px; background: var(--bubble-in-bg); box-shadow: var(--shadow-sm); }
 .message-line.mine .message-bubble { border-color: transparent; border-radius: 17px 6px 17px 17px; color: var(--bubble-out-fg); background: var(--bubble-out-bg); }
 .message-bubble > span { font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+.message-body { margin: 0; font-size: 14px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-bubble.sticker { border-color: transparent; padding: 4px 5px; background: transparent; box-shadow: none; }
 .message-bubble.sticker > span { font-size: 42px; line-height: 1.2; filter: drop-shadow(0 3px 3px rgba(0,0,0,.14)); }
 .message-line.mine .message-bubble.sticker { color: var(--ink); background: transparent; }
@@ -794,19 +795,24 @@ button:disabled { cursor: not-allowed; opacity: .45; }
   font-size: 11.5px;
 }
 
-.oc-feed { display: flex; flex-direction: column; gap: 10px; }
+/* Open Chat bubbles reuse the friend/group bubble shape so every chat reads the
+   same: same radius, same tail corner, same shadow and meta line. */
+.oc-feed { display: flex; flex-direction: column; gap: 4px; }
 .oc-message {
-  max-width: 78%;
+  display: flex;
+  max-width: min(540px, 78%);
   align-self: flex-start;
+  flex-direction: column;
   border: 1px solid var(--bubble-in-border);
-  border-radius: 14px 14px 14px 4px;
-  padding: 8px 12px;
+  border-radius: 6px 17px 17px 17px;
+  padding: 9px 12px 6px;
   background: var(--bubble-in-bg);
+  box-shadow: var(--shadow-sm);
 }
 .oc-message.mine {
   align-self: flex-end;
   border-color: transparent;
-  border-radius: 14px 14px 4px 14px;
+  border-radius: 17px 6px 17px 17px;
   background: var(--bubble-out-bg);
   color: var(--bubble-out-fg);
 }
@@ -815,16 +821,19 @@ button:disabled { cursor: not-allowed; opacity: .45; }
   align-items: center;
   gap: 6px;
   margin-bottom: 3px;
-  color: var(--muted);
+  color: var(--blue);
   font-size: 10px;
-  font-weight: 750;
+  font-weight: 800;
   letter-spacing: .01em;
 }
-.oc-message.mine .oc-message-head { color: color-mix(in srgb, var(--bubble-out-fg) 62%, transparent); }
+.oc-message.mine .oc-message-head { color: color-mix(in srgb, var(--bubble-out-fg) 72%, transparent); }
 .oc-message-head.owner { color: var(--warn-text); }
 .oc-message.mine .oc-message-head.owner { color: color-mix(in srgb, var(--bubble-out-fg) 85%, transparent); }
 .oc-message-head time { margin-left: auto; font-weight: 500; font-size: 9.5px; opacity: .75; }
-.oc-message-body { margin: 0; font-size: 13px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.oc-message .copy-msg-btn { width: 15px; height: 15px; margin-left: 2px; }
+.oc-message.mine .copy-msg-btn { color: color-mix(in srgb, var(--bubble-out-fg) 70%, transparent); }
+.oc-message .reply-quote { margin: 0 0 5px; }
+.oc-message-body { margin: 0; font-size: 14px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
 .oc-system-notice {
   display: flex;
   align-items: center;
@@ -1028,14 +1037,48 @@ button:disabled { cursor: not-allowed; opacity: .45; }
   border-bottom: 1px solid var(--line);
   background: var(--panel-soft, transparent);
 }
-.square-feed {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 14px;
+/* Shares the chat column so the square looks like every other conversation. */
+.square-feed { display: flex; flex-direction: column; gap: 2px; }
+.square-thread-block { display: flex; flex-direction: column; gap: 2px; margin-bottom: 10px; }
+.square-replies {
+  list-style: none;
+  margin: 0 0 0 14px;
+  padding: 0 0 0 12px;
+  border-left: 2px solid var(--line);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 2px;
+}
+.square-replies .message-bubble { max-width: min(460px, 70%); }
+.square-footer {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--paper) 96%, transparent);
+  backdrop-filter: blur(15px);
+}
+.square-footer .composer { border-top: 0; }
+.square-reply-composer { padding-top: 0; }
+.square-footer .composer-field textarea {
+  min-width: 0;
+  flex: 1;
+  max-height: 96px;
+  resize: none;
+  border: 0;
+  outline: 0;
+  color: var(--ink);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.square-footnote {
+  margin: 0;
+  padding: 0 clamp(17px, 3.5vw, 46px) calc(9px + env(safe-area-inset-bottom));
+  color: var(--muted);
+  font-size: 9.5px;
+  line-height: 1.5;
 }
 .square-post {
   border: 1px solid var(--line);
@@ -1056,11 +1099,12 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 }
 .square-handle {
   font-family: "SFMono-Regular", Consolas, monospace;
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--text);
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--blue);
   overflow-wrap: anywhere;
 }
+.message-line.mine .square-handle { color: color-mix(in srgb, var(--bubble-out-fg) 78%, transparent); }
 .square-post time { margin-left: auto; font-variant-numeric: tabular-nums; }
 .square-body { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
 .square-post-actions { display: flex; gap: 10px; }

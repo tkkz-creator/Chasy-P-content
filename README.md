@@ -10,25 +10,30 @@ Live Demo: https://chasyp.pages.dev
 * **Privacy First:** Messages are exchanged directly between peers, ensuring high security and privacy.
 * **Real-time Chat:** Instant and seamless message delivery.
 * **Open Chat:** Anonymous public rooms — anyone with a 6-character code can join, and everyone appears under a self-chosen handle such as `user1#4821`.
-* **Public Square:** One shared room with threaded replies, backed by the Supabase project you configure in Settings.
+* **Public Square:** One shared room, relayed browser to browser. No account, no server, no sign-up.
 * **12 languages:** English, Simplified and Traditional Chinese, Japanese, Korean, Arabic (RTL), Spanish, French, German, Portuguese, Italian and Russian.
 * **Terms of Service:** Every identity must accept the Terms before it can send anything.
 
 ## 🏛 Public Square
 
-The square is one shared room that survives when nobody is online, so it needs a
-place to leave a post: a single table in **your own** Supabase project. Nothing is
-uploaded anywhere until you turn shared storage on in Settings.
+The square is a single shared room with **no server at all**. It is a bucket
+relay: your post is handed to every friend you are connected to, they pass it on
+in turn, and each device keeps what it has seen.
 
-1. Create a Supabase project and open the SQL editor.
-2. Run the script shown under *Settings → Shared storage → One-time database setup*.
-   It creates `public.chasyp` and enables row-level security with anon
-   `select`/`insert` and soft-delete policies.
-3. Paste the project URL and the **anon** key into Settings and save.
+| Rule | Value |
+| --- | --- |
+| History kept per device | **500 entries**, oldest dropped first |
+| Relay hops | **2** (friends of friends) |
+| Hand-offs per post | **4** |
+| Relay runs | only while the square is on screen |
 
-Posts are rendered from the table, replies are linked by `reply_to`, and the
-`client_id` unique constraint makes retries idempotent. Direct messages and groups
-never touch Supabase.
+Because there is nothing behind it, the square only moves while people have
+Chasy P open. **Relay pauses** the moment you open a friend chat, a group or an
+Open Chat room: incoming posts wait in a local inbox, and reopening the square
+drains that inbox and passes them on. Nothing is ever posted on your behalf.
+
+Posts are attributed only to the handle you pick in *Settings → Square nickname*
+(`user1#4821`); your account nickname, bio and friend list are never attached.
 
 ## 🔓 Open Chat
 
@@ -96,8 +101,8 @@ npm run build      # typecheck, then a single-file production build
 * `src/App.tsx` holds the application: identities, friends, groups, the PeerJS transport, and
   the Open Chat engine.
 * `src/lib/` contains the testable core: moderation, Open Chat rules/state/protocol,
-  nicknames/handles, the Public Square transport and row mapping, wire-payload
-  sanitizers, and Terms acceptance.
+  nicknames/handles, the Public Square bucket relay, wire-payload sanitizers, and
+  Terms acceptance.
 * `src/i18n/` holds the locale registry, the provider (`useT`/`useLocale`, persisted
   per device, sets `<html lang/dir>`), and one catalogue per language. Tests assert
   key parity, placeholder parity and that no value was left in English.

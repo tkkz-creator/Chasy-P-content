@@ -527,3 +527,141 @@ describe("Open Chat — host side", () => {
     expect(document.body.textContent).toContain("administrator limit of 30");
   }, 60000);
 });
+
+describe("Public Square relay — pause and resume", () => {
+  /** Writes a second identity's friend record so the app dials a scripted peer. */
+  const seedFriend = (peerId: string) => {
+    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    const me = stored.accounts[0];
+    const now = Date.now();
+    stored.friends[me.id] = [
+      {
+        id: "friend-1",
+        peerId,
+        nickname: "Rin",
+        bio: "",
+        color: "#224466",
+        createdAt: now,
+        addedAt: now,
+        relation: "active",
+      },
+    ];
+    localStorage.setItem("chsyp-local-v1", JSON.stringify(stored));
+    return me;
+  };
+
+  const restart = async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<App />);
+    });
+    await settle();
+  };
+
+  const makePost = (id: string, hops = 0) => ({
+    id,
+    kind: "post",
+    nickname: "user7",
+    tag: "1234",
+    body: `relayed ${id}`,
+    replyTo: null,
+    senderHash: "remote-hash",
+    sentAt: Date.now(),
+    hops,
+  });
+
+  it("buffers posts while a friend chat is open and relays them when the square returns", async () => {
+    await onboard("relayer", false);
+    const me = seedFriend("peer-rin");
+    await restart();
+
+    // Rin connects to us; the app dials nothing while it is the lower id.
+    const friend = new FakePeer("peer-rin");
+    void friend;
+    const appPeer = [...FakePeer.registry.values()].find((peer) => peer.id !== "peer-rin")!;
+    expect(appPeer).toBeTruthy();
+    // FakeConn(peer who dials, peer being dialled): the app reads `conn.peer`
+    // as the remote side, which is the friend record it matches against.
+    const incoming = new FakeConn(appPeer.id, "peer-rin");
+    incoming.open = true;
+    await act(async () => {
+      appPeer.emit("connection", incoming);
+    });
+    await settle(2);
+    await act(async () => {
+      incoming.emit("open");
+    });
+    await settle(8);
+
+    // A post arrives while we are in the friend conversation: it must be queued.
+    await act(async () => {
+      incoming.emit("data", { type: "square-post", post: makePost("p1") });
+    });
+    await settle(4);
+
+    let stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    expect(stored.square[me.id].posts ?? []).toHaveLength(0);
+    expect(stored.square[me.id].relay.inbox).toHaveLength(1);
+
+    // Reopening the square drains the inbox and shows the post.
+    await click(find("Square"));
+    await settle(6);
+    expect(document.body.textContent).toContain("relayed p1");
+    stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    expect(stored.square[me.id].posts).toHaveLength(1);
+    expect(stored.square[me.id].relay.inbox).toHaveLength(0);
+  }, 30000);
+
+  it("shows exactly one create-room button in Open Chat", async () => {
+    await onboard("onebutton", true);
+    // The room list carries exactly one entry point; the pane keeps its own
+    // empty-state call to action, matching every other section.
+    const inList = Array.from(document.querySelectorAll("aside button")).filter((button) =>
+      (button.textContent ?? "").includes("Create or join a room")
+    );
+    expect(inList).toHaveLength(1);
+  }, 30000);
+});
+
+describe("Open Chat — spoofing", () => {
+  it("ignores a message that claims another member's seat", async () => {
+    await onboard("victim", true);
+    const code = "SPF001";
+    const host = fakeHostFor(code);
+    await click(find("Create or join a room"));
+    await click(find("Join with a code"));
+    await type(document.getElementById("oc-code") as HTMLInputElement, code);
+    await click(find("Join room"));
+    await settle(20);
+
+    const conn = (host.host._connections.get(host.host.id) ?? [])[0];
+    expect(conn, "the joiner should be connected to the host").toBeTruthy();
+
+    // The attacker (the host peer) posts as the *host* seat — allowed — and then
+    // as a seat that is not its own — which must be dropped.
+    await act(async () => {
+      conn.emit("data", {
+        from: "host",
+        packet: {
+          type: "oc-msg",
+          roomCode: code,
+          message: {
+            id: "spoof-1",
+            roomId: code,
+            seatId: "ghost-seat",
+            userNumber: 9,
+            senderName: "host#0001",
+            text: "I am somebody else",
+            kind: "text",
+            sentAt: Date.now(),
+          },
+        },
+      });
+    });
+    await settle(4);
+    expect(document.querySelector(".oc-feed")?.textContent ?? "").not.toContain("I am somebody else");
+  }, 30000);
+});

@@ -37,6 +37,7 @@ import {
 import {
   appendOpenMessage,
   emptyOpenChatState,
+  normalizeOpenChatMessage,
   normalizeOpenChatState,
   type OpenChatMessage,
   type OpenChatState,
@@ -61,28 +62,34 @@ import { safeAvatarUrl, safeColor, safeId, safePeerId, safeString, safeTimestamp
 import { useLocale, useT } from "./i18n/I18nProvider";
 import { defaultNickname, isValidNickname, nextTag, sanitizeNickname } from "./lib/nickname";
 import {
+  SQUARE_MESSAGE_LIMIT,
   SQUARE_POST_MAX,
-  SQUARE_REPLY_MAX,
-  SQUARE_ROOM_CODE,
-  buildInsertUrl,
-  buildReadUrl,
-  isSquareConfigured,
-  normalizeSquareUrl,
-  rowToPost,
+  SQUARE_SEEN_LIMIT,
+  SQUARE_REPLY_LIMIT,
+  canCarry,
+  drainInbox,
+  emptySquareRelay,
+  gateFor,
+  mergeSquarePosts,
+  normalizeSquarePost,
+  noteRelay,
+  queueSquarePosts,
+  relayCopy,
   senderHash,
-  squareHeaders,
-  SQUARE_SQL,
-  type SquareConfig,
+  shouldRelay,
+  squareHandle,
+  type SquareHandle,
   type SquarePost,
-  type SquareRow,
+  type SquareRelay,
 } from "./lib/square";
-import { openChatLabel } from "./lib/nickname";
 import {
   previewText,
   replyFields,
   replyPreview,
   toReplyDraft,
+  type QuotableMessage,
   type ReplyDraft,
+  type ReplyPreview,
 } from "./lib/replies";
 import { LOCALES, LOCALE_LABELS, type Locale } from "./i18n";
 import { tGlobal } from "./i18n";
@@ -218,11 +225,12 @@ type Tombstone = {
 };
 
 type SquareState = {
-  /** Posts cached from shared storage, newest last. */
+  /** Posts this device has seen, oldest first; capped at 500. */
   posts: SquarePost[];
-  /** Square configuration per account; absent means shared storage is off. */
-  config: SquareConfig;
-  handle?: { nickname: string; tag: string };
+  /** This account's square handle. */
+  handle?: SquareHandle;
+  /** Bucket-relay bookkeeping: buffered posts, seen ids, hand-off counts. */
+  relay: SquareRelay;
   lastReadAt?: number;
 };
 
@@ -290,7 +298,8 @@ type Packet =
   | { type: "control-ack"; eventId: string }
   | { type: "account-deleted"; senderId: string; peerId: string }
   | { type: "account-deleted-ack"; senderId: string }
-  | { type: "invite-intro"; profile: Profile };
+  | { type: "invite-intro"; profile: Profile }
+  | { type: "square-post"; post: SquarePost };
 
 /* -------------------------------- constants ------------------------------- */
 
@@ -305,8 +314,6 @@ const SESSION_KEY = "chsyp-active-account";
 const INVITE_PREFIX = "chsyp-invite-";
 const TRANSFER_PREFIX = "chsyp-xfer-";
 const TRANSFER_CHUNK = 14000;
-/** How many square posts are cached locally for offline reading. */
-const SQUARE_CACHE_LIMIT = 200;
 const MSG_LIMIT_SHORT = 100;
 const MSG_LIMIT_LONG = 500;
 const MONTH = 30 * 24 * 60 * 60 * 1000;
@@ -686,18 +693,13 @@ function normalizeSquareState(input: unknown): SquareState {
     input && typeof input === "object" && !Array.isArray(input)
       ? (input as Record<string, unknown>)
       : {};
-  const rawConfig = record.config;
-  const configRecord =
-    rawConfig && typeof rawConfig === "object" ? (rawConfig as Record<string, unknown>) : {};
-  const config: SquareConfig = {
-    url: normalizeSquareUrl(typeof configRecord.url === "string" ? configRecord.url : ""),
-    anonKey: typeof configRecord.anonKey === "string" ? configRecord.anonKey.trim() : "",
-  };
   const posts = Array.isArray(record.posts)
-    ? record.posts
-        .map((item) => rowToPost(item as SquareRow))
-        .filter((item): item is SquarePost => !!item)
-        .slice(-SQUARE_CACHE_LIMIT)
+    ? mergeSquarePosts(
+        [],
+        record.posts
+          .map((item) => normalizeSquarePost(item))
+          .filter((item): item is SquarePost => !!item)
+      )
     : [];
   const rawHandle =
     record.handle && typeof record.handle === "object"
@@ -705,11 +707,27 @@ function normalizeSquareState(input: unknown): SquareState {
       : null;
   const handle =
     rawHandle && typeof rawHandle.nickname === "string" && isValidNickname(rawHandle.nickname)
-      ? { nickname: rawHandle.nickname, tag: String(rawHandle.tag ?? "").replace(/\D/g, "").slice(0, 4) || "0000" }
+      ? {
+          nickname: rawHandle.nickname,
+          tag: String(rawHandle.tag ?? "").replace(/\D/g, "").slice(0, 4) || "0000",
+        }
       : undefined;
+  const rawRelay =
+    record.relay && typeof record.relay === "object" ? (record.relay as Record<string, unknown>) : {};
+  const relay: SquareRelay = {
+    ...emptySquareRelay(),
+    seen: Array.isArray(rawRelay.seen)
+      ? rawRelay.seen.filter((id): id is string => typeof id === "string").slice(-SQUARE_SEEN_LIMIT)
+      : [],
+  };
+  if (rawRelay.relayCopies && typeof rawRelay.relayCopies === "object") {
+    for (const [key, value] of Object.entries(rawRelay.relayCopies as Record<string, unknown>)) {
+      if (typeof value === "number" && Number.isFinite(value)) relay.relayCopies[key] = value;
+    }
+  }
   return {
     posts,
-    config,
+    relay,
     handle,
     lastReadAt: typeof record.lastReadAt === "number" ? safeTimestamp(record.lastReadAt) : 0,
   };
@@ -918,6 +936,27 @@ function processAvatarFile(file: File): Promise<{ dataUrl: string; bytes: number
 }
 
 /* ------------------------------- primitives ------------------------------- */
+
+/** The quoted parent of a reply; one component so every chat quotes alike. */
+function ReplyQuote({
+  parent,
+  preview,
+}: {
+  parent?: QuotableMessage | null;
+  preview?: ReplyPreview | null;
+}) {
+  const t = useT();
+  const quote = replyPreview(parent, preview ?? undefined, t("messages.deletedParent"));
+  return (
+    <span className="reply-quote">
+      <CornerDownRight size={11} />
+      <span className="reply-quote-body">
+        {quote.senderName && <strong>{quote.senderName}</strong>}
+        <span>{quote.text}</span>
+      </span>
+    </span>
+  );
+}
 
 function MessageText({ text, linksEnabled }: { text: string; linksEnabled: boolean }) {
   const t = useT();
@@ -1188,7 +1227,7 @@ function Onboarding({
                 disabled={!age || !risk || !availability || !termsChecked}
                 onClick={() => onCreate(makeProfile(nickname, bio))}
               >
-                Agree and enter
+                {t("onboarding.agree")}
               </button>
             </div>
           </motion.section>
@@ -1425,7 +1464,7 @@ function EditProfileDialog({
                 disabled={!consentAgreed}
                 onClick={applyPendingImage}
               >
-                Apply icon
+                {t("identity.iconApply")}
               </button>
               <button
                 type="button"
@@ -1459,7 +1498,7 @@ function EditProfileDialog({
                 className="secondary-button small danger-text"
                 onClick={() => setAvatarImage(null)}
               >
-                <Trash2 size={14} /> Remove icon (use text)
+                <Trash2 size={14} /> {t("identity.iconRemove")}
               </button>
             )}
           </div>
@@ -1473,7 +1512,7 @@ function EditProfileDialog({
         disabled={!valid || pendingImage !== null}
         onClick={() => onSave(nickname, bio, avatarImage)}
       >
-        Save profile
+        {t("identity.save")}
       </button>
     </Modal>
   );
@@ -1827,7 +1866,6 @@ function SettingsDialog({
   locale,
   onLocale,
   square,
-  onSquareConfig,
   onSquareNickname,
 }: {
   theme: Theme;
@@ -1858,18 +1896,11 @@ function SettingsDialog({
   locale: Locale;
   onLocale: (locale: Locale) => void;
   square: SquareState | undefined;
-  onSquareConfig: (config: SquareConfig) => void;
   onSquareNickname: (nickname: string) => void;
 }) {
   const t = useT();
-  const [squareUrl, setSquareUrl] = useState(square?.config.url ?? "");
-  const [squareKey, setSquareKey] = useState(square?.config.anonKey ?? "");
   const [squareNick, setSquareNick] = useState(square?.handle?.nickname ?? "");
   const [squareNotice, setSquareNotice] = useState("");
-  const squareEnabled = isSquareConfigured({ url: squareUrl, anonKey: squareKey });
-  const squareDirty =
-    normalizeSquareUrl(squareUrl) !== (square?.config.url ?? "") ||
-    squareKey.trim() !== (square?.config.anonKey ?? "");
   return (
     <Modal onClose={onClose} className="medium-modal" labelledBy="modal-title">
       <ModalHeader title={t("common.settings")} subtitle={t("settings.subtitle")} onClose={onClose} />
@@ -1922,80 +1953,13 @@ function SettingsDialog({
       <p className="small-label section-gap">{t("settings.sharedStorage")}</p>
       <p className="settings-hint">{t("settings.sharedStorageDetail")}</p>
       <div className="form-stack">
-        <label className="field">
-          <span>{t("square.projectUrl")}</span>
-          <input
-            className="text-input"
-            value={squareUrl}
-            placeholder="https://your-project.supabase.co"
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => {
-              setSquareUrl(event.target.value);
-              setSquareNotice("");
-            }}
-          />
-        </label>
-        <label className="field">
-          <span>{t("square.anonKey")}</span>
-          <input
-            className="text-input"
-            value={squareKey}
-            type="password"
-            placeholder="eyJhbGciOi…"
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => {
-              setSquareKey(event.target.value);
-              setSquareNotice("");
-            }}
-          />
-          <small className="field-hint">{t("square.anonKeyHint")}</small>
-        </label>
-        {squareUrl.trim() && !isSquareConfigured({ url: squareUrl, anonKey: "x" }) && (
-          <p className="field-hint danger-text">{t("square.urlInvalid")}</p>
-        )}
-        <div className="square-settings-actions">
-          <button
-            className="primary-button small"
-            disabled={!squareDirty}
-            onClick={() => {
-              const url = normalizeSquareUrl(squareUrl);
-              if (!url) {
-                setSquareNotice(t("square.urlInvalid"));
-                return;
-              }
-              onSquareConfig({ url, anonKey: squareKey.trim() });
-              setSquareUrl(url);
-              setSquareNotice(t("settings.sharedStorageSaved"));
-            }}
-          >
-            {t("common.save")}
-          </button>
-          {squareEnabled && (
-            <button
-              className="secondary-button small"
-              onClick={() => {
-                onSquareConfig({ url: "", anonKey: "" });
-                setSquareUrl("");
-                setSquareKey("");
-                setSquareNotice(t("settings.sharedStorageOff"));
-              }}
-            >
-              {t("settings.sharedStorageDisable")}
-            </button>
-          )}
-        </div>
-        {squareNotice && <p className="field-hint">{squareNotice}</p>}
-        <p className="settings-hint">
-          {t("settings.sharedStorageNickname")}
-        </p>
+        <p className="settings-hint">{t("settings.sharedStorageNickname")}</p>
         <div className="square-nickname-row">
           <input
             className="text-input"
             value={squareNick}
             maxLength={12}
-            placeholder={square?.handle ? `${square.handle.nickname}#${square.handle.tag}` : "user1"}
+            placeholder={square?.handle ? squareHandle(square.handle) : "user1"}
             onChange={(event) => setSquareNick(event.target.value)}
           />
           <button
@@ -2009,11 +1973,7 @@ function SettingsDialog({
             {t("common.save")}
           </button>
         </div>
-        <details className="technical-note square-sql">
-          <summary>{t("square.setupTitle")}</summary>
-          <p>{t("square.setupBody")}</p>
-          <pre>{SQUARE_SQL}</pre>
-        </details>
+        {squareNotice && <p className="field-hint">{squareNotice}</p>}
       </div>
 
       <p className="small-label section-gap">{t("settings.connection")}</p>
@@ -2065,19 +2025,6 @@ function SettingsDialog({
             <strong>{t("terms.title")}</strong>
             <small>
               Version {TERMS_VERSION} · {termsAccepted ? t("settings.termsAccepted") : t("settings.termsNotAccepted")}
-            </small>
-          </span>
-        </button>
-      </div>
-
-      <p className="small-label section-gap">Legal</p>
-      <div className="action-list compact-actions">
-        <button onClick={onShowTerms}>
-          <ScrollText size={18} />
-          <span>
-            <strong>Terms of Service</strong>
-            <small>
-              Version {TERMS_VERSION} · {termsAccepted ? "accepted on this identity" : "not accepted yet"}
             </small>
           </span>
         </button>
@@ -2242,8 +2189,6 @@ function App() {
   const [messageActions, setMessageActions] = useState<ChatMessage | null>(null);
   const [replyDraft, setReplyDraft] = useState<ReplyDraft | null>(null);
   const longPressRef = useRef<{ timer: number; fired: boolean } | null>(null);
-  const [squareBusy, setSquareBusy] = useState(false);
-  const [squareError, setSquareError] = useState("");
   const [modal, setModal] = useState<
     | "add" | "account" | "edit-profile" | "delete-account" | "group" | "group-info"
     | "friend-actions" | "about" | "import" | "settings" | "erase-device"
@@ -2283,6 +2228,7 @@ function App() {
   const [ocMembersOpen, setOcMembersOpen] = useState(false);
   const [ocRulesOpen, setOcRulesOpen] = useState(false);
   const [ocComposerText, setOcComposerText] = useState("");
+  const [ocReplyDraft, setOcReplyDraft] = useState<ReplyDraft | null>(null);
   const [ocHint, setOcHint] = useState("");
   const [ocBusy, setOcBusy] = useState("");
   const ocPeersRef = useRef<Map<string, Peer>>(new Map());
@@ -2294,7 +2240,10 @@ function App() {
   const peerRef = useRef<Peer | null>(null);
   const invitePeerRef = useRef<Peer | null>(null);
   const connectionsRef = useRef<Map<string, DataConnection>>(new Map());
+  /** True only while the square is on screen; the bucket relay runs then. */
+  const squareRelayActiveRef = useRef(false);
   const packetHandlerRef = useRef<((packet: Packet, conn: DataConnection, ownerId: string) => void) | null>(null);
+  const squareReceiveRef = useRef<((post: unknown) => void) | null>(null);
   const openHandlerRef = useRef<((conn: DataConnection, ownerId: string) => void) | null>(null);
   const connectToRef = useRef<((peerId: string) => DataConnection | null) | null>(null);
   const forceDialRef = useRef<Set<string>>(new Set());
@@ -2956,20 +2905,49 @@ function App() {
     [ocBroadcast, ocMutate, ocRoute]
   );
 
-  /** Accepts a room message, masking banned words with the room's own list. */
+  /**
+   * Accepts a room message, masking banned words with the room's own list.
+   *
+   * `fromPeerId` is the peer the packet actually arrived from. A member may only
+   * speak for its own seat; the host is the one hop that may forward somebody
+   * else's message, so it passes the author's roster peer id instead.
+   */
   const ocHandleMessage = useCallback(
-    (roomId: string, message: OpenChatMessage) => {
+    (roomId: string, message: OpenChatMessage, fromPeerId: string) => {
       const ownerId = activeIdRef.current;
       const state = ownerId ? dataRef.current.openChat?.[ownerId] : undefined;
       const room = state?.rooms[roomId];
       if (!room) return;
-      const seatedAuthor = room.members.some((member) => member.id === message.seatId);
       const isMine = state?.membership[roomId]?.memberId === message.seatId;
-      if (!seatedAuthor && !isMine) return;
-      const authorPeerId = room.members.find((member) => member.id === message.seatId)?.peerId ?? "";
-      if (authorPeerId && (state?.bans[roomId] ?? []).includes(authorPeerId)) return;
-      const text = message.kind === "system" ? message.text : maskBannedWords(message.text, room.bannedWords);
-      ocAppendMessage(roomId, { ...message, text, roomId });
+      const author = room.members.find((member) => member.id === message.seatId);
+      if (!author && !isMine) return;
+      // A member must not be able to post as somebody else: the handle comes from
+      // the roster, and the author seat must match the peer that sent it.
+      if (!isMine && (!author || !fromPeerId || author.peerId !== fromPeerId)) return;
+      if (author && (state?.bans[roomId] ?? []).includes(author.peerId)) return;
+      const safe = normalizeOpenChatMessage(message, roomId);
+      if (!safe) return;
+      const mineHandle = state?.membership[roomId];
+      const senderName = isMine
+        ? mineHandle
+          ? `${mineHandle.nickname ?? ""}#${String(mineHandle.tag ?? "").padStart(4, "0")}`
+          : safe.senderName
+        : author
+          ? `${author.nickname ?? ""}#${String(author.tag ?? "").padStart(4, "0")}`
+          : safe.senderName;
+      const text = safe.kind === "system" ? safe.text : maskBannedWords(safe.text, room.bannedWords);
+      // Quoted text is masked with the same list, otherwise a muted word would
+      // survive inside a reply's quote strip.
+      const replyPreview = safe.replyPreview
+        ? { ...safe.replyPreview, text: maskBannedWords(safe.replyPreview.text, room.bannedWords) }
+        : undefined;
+      ocAppendMessage(roomId, {
+        ...safe,
+        roomId,
+        senderName,
+        replyPreview,
+        text,
+      });
     },
     [ocAppendMessage]
   );
@@ -3085,7 +3063,7 @@ function App() {
 
   /** Single entry point for every inbound Open Chat packet. */
   const ocHandlePacket = useCallback(
-    (raw: unknown, roomId: string) => {
+    (raw: unknown, roomId: string, fromPeerId = "") => {
       if (!raw || typeof raw !== "object") return;
       const envelope = raw as { packet?: unknown; target?: unknown };
       const packet = (envelope.packet ?? raw) as OpenChatPacket;
@@ -3155,7 +3133,11 @@ function App() {
           ocApplySync(packet, roomId);
           return;
         case "oc-msg": {
-          ocHandleMessage(roomId, packet.message);
+          // The host re-broadcasts on behalf of the author, so it passes the
+          // roster peer id; everybody else vouches only for themselves.
+          const authorPeerId =
+            room.members.find((member) => member.id === packet.message?.seatId)?.peerId ?? "";
+          ocHandleMessage(roomId, packet.message, iAmHost ? authorPeerId : fromPeerId);
           // Star topology: the host is the only node every member is connected
           // to, so it re-broadcasts a member's message to the other members.
           if (iAmHost) {
@@ -3215,7 +3197,7 @@ function App() {
     const attach = (conn: DataConnection) => {
       conn.on("data", (payload) => {
         if (disposed) return;
-        ocHandlePacketRef.current?.(payload, roomId);
+        ocHandlePacketRef.current?.(payload, roomId, conn.peer);
       });
       conn.on("error", () => undefined);
       return conn;
@@ -3399,12 +3381,16 @@ function App() {
       return;
     }
 
+    // If the quoted message fell out of the history while the user was typing,
+    // send their text anyway rather than dropping it.
+    const quoted = ocReplyDraft ? ocMessages.some((item) => item.id === ocReplyDraft.messageId) : false;
     const message: OpenChatMessage = {
       id: uid(),
       roomId: ocRoom.id,
       seatId: ocMembership.memberId,
       userNumber: ocMembership.userNumber,
       senderName: myHandleLabel,
+      ...replyFields(quoted ? ocReplyDraft : null),
       text: maskBannedWords(text, ocRoom.bannedWords),
       kind: "text",
       sentAt: Date.now(),
@@ -3414,6 +3400,7 @@ function App() {
       current.lastSentAt[ocRoom.id] = Date.now();
     });
     setOcComposerText("");
+    setOcReplyDraft(null);
     ocBroadcast(ocRoom.id, { type: "oc-msg", roomCode: ocRoom.id, message });
   };
 
@@ -3451,6 +3438,39 @@ function App() {
     });
     ocBroadcast(ocRoom.id, roomToSyncPayload(nextRoom));
     setOcHint(t("oc.nicknameSaved"));
+  };
+
+  const beginReplyOpenChat = (message: OpenChatMessage) => {
+    if (!active) return;
+    // Threads stay one level deep: quoting a quote targets the thread root, so a
+    // reply can never be orphaned by its own parent scrolling out of history.
+    const root =
+      message.replyTo && message.kind !== "system"
+        ? ocMessages.find((item) => item.id === message.replyTo) ?? message
+        : message;
+    setOcReplyDraft(
+      toReplyDraft(
+        {
+          id: root.id,
+          senderId: root.seatId,
+          senderName: root.senderName ?? myHandleLabel,
+          text: root.text,
+          kind: root.kind,
+          sentAt: root.sentAt,
+        },
+        t("common.you"),
+        root.seatId === ocMySeatId
+      )
+    );
+  };
+
+  const startLongPressOpenChat = (message: OpenChatMessage) => {
+    longPressRef.current?.timer && window.clearTimeout(longPressRef.current.timer);
+    const timer = window.setTimeout(() => {
+      longPressRef.current = { timer: 0, fired: true };
+      beginReplyOpenChat(message);
+    }, 500);
+    longPressRef.current = { timer, fired: false };
   };
 
   const ocPromote = (seatId: string) => {
@@ -3731,6 +3751,12 @@ function App() {
         }
         return { ...prev, [packet.senderId]: packet.avatarImage };
       });
+      return;
+    }
+
+    if (packet.type === "square-post") {
+      // Bucket relay: store it now, hand it on if the square is in view.
+      squareReceiveRef.current?.(packet.post);
       return;
     }
 
@@ -4160,9 +4186,6 @@ function App() {
     if (!text) return;
     copyText(text).then((ok) => notify(ok ? label : t("common.copyFailed")));
   };
-
-  /** Records Terms acceptance for a brand-new identity at creation time. */
-
 
   /** Records Terms acceptance for a brand-new identity at creation time. */
   const recordTermsFor = (accountId: string) => {
@@ -4896,14 +4919,8 @@ function App() {
 
   const squareState = active ? data.square?.[active.id] : undefined;
   const squarePosts = squareState?.posts ?? [];
-  const squareConfigured = isSquareConfigured(squareState?.config);
   const squareSenderHash = active ? senderHash(active.id) : "";
-  const squareHandleLabel = squareState?.handle
-    ? `${squareState.handle.nickname}#${squareState.handle.tag}`
-    : active
-      ? openChatLabel(null, 1)
-      : "";
-
+  const squareHandleLabel = squareState?.handle ? squareHandle(squareState.handle) : "user1#0000";
   /** Writes only this account's square slice. */
   const squareMutate = useCallback(
     (recipe: (state: SquareState) => void) => {
@@ -4912,7 +4929,7 @@ function App() {
       mutate((draft) => {
         if (!draft.square) draft.square = {};
         if (!draft.square[ownerId]) {
-          draft.square[ownerId] = { posts: [], config: { url: "", anonKey: "" } };
+          draft.square[ownerId] = { posts: [], relay: emptySquareRelay() };
         }
         recipe(draft.square[ownerId]);
       });
@@ -4920,124 +4937,169 @@ function App() {
     [mutate]
   );
 
-  /**
-   * Merges freshly fetched rows into the cache by client id. Rows are trusted
-   * only after `rowToPost` has clamped them, so a hostile project cannot inject
-   * markup or an oversized body.
-   */
-  const squareMerge = useCallback(
-    (rows: SquareRow[]) => {
-      const incoming = rows.map((row) => rowToPost(row)).filter((post): post is SquarePost => !!post);
-      if (!incoming.length) return;
+  /** The square hands out a handle on first use, exactly like Open Chat seats. */
+  const ensureSquareHandle = useCallback(() => {
+    if (activeIdRef.current && !dataRef.current.square?.[activeIdRef.current]?.handle) {
       squareMutate((state) => {
-        const byClient = new Map(state.posts.map((post) => [post.clientId, post]));
-        for (const post of incoming) byClient.set(post.clientId, post);
-        state.posts = Array.from(byClient.values())
-          .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))
-          .slice(-SQUARE_CACHE_LIMIT);
+        const nickname = defaultNickname(1);
+        state.handle = { nickname, tag: String(nextTag(nickname, [])).slice(0, 4) };
+      });
+    }
+  }, [squareMutate]);
+
+  /**
+   * Adds posts to the history (newest last) and records them as seen, so the
+   * same post is never stored or relayed twice.
+   */
+  const squareIngest = useCallback(
+    (posts: SquarePost[]) => {
+      if (!posts.length) return;
+      squareMutate((state) => {
+        state.posts = mergeSquarePosts(state.posts, posts, SQUARE_MESSAGE_LIMIT);
+        // Seen + relay slot in one step: a post we hold must still be carriable.
+        state.relay = gateFor(state.relay, posts.map((post) => post.id));
       });
     },
     [squareMutate]
   );
 
-  const squareRefresh = useCallback(async () => {
-    const config = dataRef.current.square?.[activeIdRef.current ?? ""]?.config;
-    if (!isSquareConfigured(config)) {
-      setSquareError(tGlobal("square.connectRequired"));
-      return;
-    }
-    setSquareBusy(true);
-    setSquareError("");
-    try {
-      const response = await fetch(buildReadUrl(config!), {
-        headers: squareHeaders(config!),
-        method: "GET",
-      });
-      if (!response.ok) throw new Error(String(response.status));
-      const rows = (await response.json()) as SquareRow[];
-      squareMerge(Array.isArray(rows) ? rows.slice(-SQUARE_CACHE_LIMIT) : []);
-    } catch {
-      setSquareError(tGlobal("square.offline"));
-    } finally {
-      setSquareBusy(false);
-    }
-  }, [squareMerge]);
+  /**
+   * Hands a post to every connected neighbour.
+   *
+   * This is the bucket relay: each friend who receives it stores it and passes
+   * it on in turn, up to `SQUARE_MAX_HOPS`. It only runs while the square is on
+   * screen — see `squareRelayActive`.
+   */
+  const squareFanOut = useCallback(
+    (post: SquarePost) => {
+      const copy = relayCopy(post);
+      let sent = 0;
+      for (const friend of dataRef.current.friends[activeIdRef.current ?? ""] ?? []) {
+        if (friend.relation !== "active") continue;
+        const conn = connectionsRef.current.get(friend.peerId);
+        if (!conn?.open) continue;
+        try {
+          conn.send({ type: "square-post", post: copy } satisfies Packet);
+          sent += 1;
+        } catch {
+          /* a dead link is retried the next time the square relays */
+        }
+      }
+      if (sent > 0) {
+        squareMutate((state) => {
+          // The slot was opened on ingest; counting here keeps it honest.
+          state.relay = canCarry(state.relay, post.id)
+            ? noteRelay(state.relay, post.id)
+            : state.relay;
+        });
+      }
+      return sent;
+    },
+    [squareMutate]
+  );
 
   const squareSend = useCallback(
-    async (body: string, kind: "post" | "reply", replyTo: SquarePost | null) => {
-      const ownerId = activeIdRef.current;
-      const state = ownerId ? dataRef.current.square?.[ownerId] : undefined;
-      const config = state?.config;
-      if (!ownerId || !isSquareConfigured(config)) {
-        setSquareError(tGlobal("square.connectRequired"));
-        return;
-      }
-      const limit = kind === "reply" ? SQUARE_REPLY_MAX : SQUARE_POST_MAX;
+    (body: string, kind: "post" | "reply", replyTo: SquarePost | null) => {
+      if (!active) return;
+      const limit = kind === "reply" ? SQUARE_REPLY_LIMIT : SQUARE_POST_MAX;
       const trimmed = body.trim().slice(0, limit);
       if (!trimmed) return;
-      const handle = state?.handle ?? { nickname: "user1", tag: "0000" };
-      const clientId = `${senderHash(ownerId)}-${Date.now().toString(36)}-${Math.random()
-        .toString(36)
-        .slice(2, 8)}`;
-      const optimistic: SquarePost = {
-        id: clientId,
-        roomCode: SQUARE_ROOM_CODE,
+      // Resolve the handle synchronously: a first post would otherwise be signed
+      // with the placeholder while `ensureSquareHandle` settled in the next render.
+      const handle =
+        dataRef.current.square?.[activeIdRef.current ?? ""]?.handle ??
+        (() => {
+          const nickname = defaultNickname(1);
+          return { nickname, tag: String(nextTag(nickname, [])).slice(0, 4) };
+        })();
+      ensureSquareHandle();
+      const post: SquarePost = {
+        id: uid(),
         kind,
         nickname: handle.nickname,
         tag: handle.tag,
         body: trimmed,
         replyTo: replyTo?.id ?? null,
         senderHash: squareSenderHash,
-        clientId,
-        createdAt: new Date().toISOString(),
+        sentAt: Date.now(),
+        hops: 0,
       };
-      squareMerge([
-        {
-          id: optimistic.id,
-          room_code: optimistic.roomCode,
-          kind: optimistic.kind,
-          nickname: optimistic.nickname,
-          tag: optimistic.tag,
-          body: optimistic.body,
-          reply_to: optimistic.replyTo,
-          sender_hash: optimistic.senderHash,
-          client_id: optimistic.clientId,
-          created_at: optimistic.createdAt,
-        },
-      ]);
-      setSquareBusy(true);
-      setSquareError("");
-      try {
-        const response = await fetch(buildInsertUrl(config!), {
-          method: "POST",
-          headers: { ...squareHeaders(config!), Prefer: "return=representation,resolution=merge-duplicates" },
-          body: JSON.stringify([
-            {
-              room_code: SQUARE_ROOM_CODE,
-              kind: kind === "reply" ? "reply" : "msg",
-              nickname: handle.nickname,
-              tag: handle.tag,
-              body: trimmed,
-              reply_to: replyTo?.id ?? null,
-              sender_hash: squareSenderHash,
-              client_id: clientId,
-            },
-          ]),
-        });
-        if (!response.ok) throw new Error(String(response.status));
-        const rows = (await response.json()) as SquareRow[];
-        if (Array.isArray(rows) && rows.length) squareMerge(rows);
-        setToast(tGlobal("square.posted"));
-      } catch {
-        // The optimistic copy stays visible; the retry hint tells the user it
-        // is not on the shared table yet.
-        setSquareError(tGlobal("square.postFailed"));
-      } finally {
-        setSquareBusy(false);
-      }
+      squareIngest([post]);
+      squareFanOut(post);
     },
-    [squareMerge, squareSenderHash]
+    [active, ensureSquareHandle, squareFanOut, squareSenderHash, squareIngest]
   );
+
+  /**
+   * Receives a relayed post from a neighbour: store it, then pass it on while
+   * the square is in front of the user. While another chat is open the post is
+   * only buffered, and `squareResumeRelay` drains that buffer when the square
+   * comes back.
+   */
+  const squareReceive = useCallback(
+    (raw: unknown) => {
+      const post = normalizeSquarePost(raw);
+      if (!post) return;
+      const state = dataRef.current.square?.[activeIdRef.current ?? ""];
+      if (state?.relay.seen.includes(post.id)) return;
+      if (state?.posts.some((item) => item.id === post.id)) return;
+
+      if (!squareRelayActiveRef.current) {
+        squareMutate((current) => {
+          current.relay = queueSquarePosts(current.relay, [post]);
+        });
+        return;
+      }
+
+      squareIngest([post]);
+      if (shouldRelay(post, state?.relay ?? emptySquareRelay())) squareFanOut(post);
+    },
+    [squareFanOut, squareIngest, squareMutate]
+  );
+
+  /**
+   * Called when the square becomes visible again: drains everything that
+   * arrived while it was closed, stores it, and relays it onward.
+   */
+  const squareResumeRelay = useCallback(() => {
+    const state = dataRef.current.square?.[activeIdRef.current ?? ""];
+    if (!state?.relay.inbox.length) return;
+    const { relay, posts } = drainInbox(state.relay);
+    squareMutate((current) => {
+      current.relay = relay;
+    });
+    if (!posts.length) return;
+    squareIngest(posts);
+    for (const post of posts) {
+      if (shouldRelay(post, relay)) squareFanOut(post);
+    }
+  }, [squareFanOut, squareIngest, squareMutate]);
+
+  squareReceiveRef.current = squareReceive;
+
+  /**
+   * The bucket relay only runs while the square is on screen *and* the tab is
+   * visible. Opening a friend chat, a group or Open Chat flips this off, and the
+   * posts that arrive meanwhile wait in the inbox until the square returns.
+   */
+  const squareRelayOpen =
+    section === "square" &&
+    termsSatisfied &&
+    (typeof document === "undefined" || document.visibilityState !== "hidden");
+
+  useEffect(() => {
+    squareRelayActiveRef.current = squareRelayOpen;
+    if (squareRelayOpen) squareResumeRelay();
+  }, [squareRelayOpen, squareResumeRelay]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      squareRelayActiveRef.current =
+        squareRelayOpen && document.visibilityState !== "hidden";
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [squareRelayOpen]);
 
   /* --------------------------------- render ------------------------------- */
 
@@ -5101,12 +5163,9 @@ function App() {
             <ScrollText size={20} />
             <div>
               <strong>{t("terms.lock.title")}</strong>
-              <p>
-                This identity has not accepted Terms version {TERMS_VERSION} yet. Chasy P stays
-                read-only until you agree.
-              </p>
+              <p>{t("terms.lock.body", { version: TERMS_VERSION })}</p>
               <button className="primary-button small" onClick={() => setTermsReview(true)}>
-                Read and accept
+                {t("terms.lock.action")}
               </button>
             </div>
           </div>
@@ -5178,11 +5237,6 @@ function App() {
                   : t("list.openChat")
           }
         >
-          {section === "open" && (
-            <button className="new-group-button oc-new-room" onClick={() => setOcLobbyOpen(true)}>
-              <Plus size={17} /> Create or join a room
-            </button>
-          )}
           {section === "open" && ocJoinedRooms.map((room) => {
             const membership = activeOpenChat.membership[room.id];
             const last = activeOpenChat.messages[room.id]?.at(-1);
@@ -5301,7 +5355,7 @@ function App() {
               <strong>{t("oc.noRooms")}</strong>
               <p>{t("oc.noRoomsBody")}</p>
               <button className="text-button" onClick={() => setOcLobbyOpen(true)}>
-                <Plus size={15} /> Create or join a room
+                <Plus size={15} /> {t("oc.createOrJoin")}
               </button>
             </div>
           )}
@@ -5329,7 +5383,9 @@ function App() {
             </motion.button>
           )}
         </AnimatePresence>
-        {section !== "square" && (
+        {/* Open Chat shows this only once it has rooms: the empty state carries
+            its own create button, so there is never a duplicate. */}
+        {section !== "square" && (section !== "open" || ocJoinedRooms.length > 0) && (
           <button
             className="new-group-button"
             onClick={() => (section === "open" ? setOcLobbyOpen(true) : setModal("group"))}
@@ -5344,14 +5400,10 @@ function App() {
           <SquarePanel
             posts={squarePosts}
             handle={squareHandleLabel}
-            configured={squareConfigured}
-            busy={squareBusy}
-            error={squareError}
             mySenderHash={squareSenderHash}
-            onRefresh={squareRefresh}
-            onPost={(body) => void squareSend(body, "post", null)}
-            onReply={(parent, body) => void squareSend(body, "reply", parent)}
-            onOpenSettings={() => setModal("settings")}
+            relayActive={squareRelayOpen}
+            onPost={(body) => squareSend(body, "post", null)}
+            onReply={(parent, body) => squareSend(body, "reply", parent)}
             locale={locale}
           />
         ) : section === "open" ? (
@@ -5391,12 +5443,9 @@ function App() {
                   <div className="conversation-intro">
                     <div className="group-avatar intro-group"><Radio size={26} /></div>
                     <h2>{t("oc.connectingHost")}</h2>
-                    <p>
-                      Waiting for the room host. Open Chat rooms live only while at least one
-                      participant has Chasy P open.
-                    </p>
+                    <p>{t("oc.waitingHost")}</p>
                     <button className="secondary-button" onClick={ocBackToRooms}>
-                      Back to rooms
+                      {t("oc.backToRooms")}
                     </button>
                   </div>
                 )}
@@ -5418,14 +5467,48 @@ function App() {
                   return (
                     <div key={message.id}>
                       {showDate && <div className="date-divider"><span>{formatDateDivider(message.sentAt)}</span></div>}
-                      <div className={`oc-message ${mine ? "mine" : ""}`}>
+                      <div
+                        className={`oc-message ${mine ? "mine" : ""}`}
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          beginReplyOpenChat(message);
+                        }}
+                        onTouchStart={() => startLongPressOpenChat(message)}
+                        onTouchEnd={endLongPress}
+                        onTouchMove={endLongPress}
+                        onTouchCancel={endLongPress}
+                      >
                         <div className={`oc-message-head ${role ?? "member"}`}>
                           {message.senderName}
                           {role === "owner" && <span className="oc-role-tag owner"><Crown size={9} /> {t("common.owner")}</span>}
                           {role === "admin" && <span className="oc-role-tag admin"><Shield size={9} /> {t("common.admin")}</span>}
                           {mine && <span className="oc-role-tag you">{t("common.you")}</span>}
                           <time>{formatTime(message.sentAt)}</time>
+                          <button
+                            className="copy-msg-btn"
+                            onClick={(event) => { event.stopPropagation(); beginReplyOpenChat(message); }}
+                            aria-label={t("messages.replyAction")}
+                          >
+                            <CornerDownRight size={11} />
+                          </button>
                         </div>
+                        {message.replyTo && (
+                          <ReplyQuote
+                            preview={message.replyPreview}
+                            parent={(() => {
+                              const found = ocMessages.find((item) => item.id === message.replyTo);
+                              return found
+                                ? {
+                                    id: found.id,
+                                    senderId: found.seatId,
+                                    senderName: found.senderName ?? "",
+                                    text: found.text,
+                                    sentAt: found.sentAt,
+                                  }
+                                : undefined;
+                            })()}
+                          />
+                        )}
                         <p className="oc-message-body">{message.text}</p>
                       </div>
                     </div>
@@ -5441,6 +5524,23 @@ function App() {
                   ocSendMessage(ocComposerText);
                 }}
               >
+                {ocReplyDraft && (
+                  <div className="composer-reply">
+                    <CornerDownRight size={13} />
+                    <span className="composer-reply-copy">
+                      <strong>{ocReplyDraft.senderName}</strong>
+                      <span>{ocReplyDraft.text}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="icon-button tiny"
+                      onClick={() => setOcReplyDraft(null)}
+                      aria-label={t("messages.cancelReply")}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                )}
                 <div className="composer-field">
                   <input
                     value={ocComposerText}
@@ -5468,12 +5568,9 @@ function App() {
               </motion.div>
               <p className="overline">{t("oc.title")}</p>
               <h2>{t("oc.emptyTitle")}</h2>
-              <p>
-                Anyone with a room code can join. Everyone appears as “User: N”, and Owners can
-                appoint up to {OPEN_CHAT_MAX_ADMINS} administrators per room.
-              </p>
+              <p>{t("oc.emptyBodyAdmins", { count: OPEN_CHAT_MAX_ADMINS })}</p>
               <button className="secondary-button desktop-empty-action" onClick={() => setOcLobbyOpen(true)}>
-                <Plus size={17} /> Create or join a room
+                <Plus size={17} /> {t("oc.createOrJoin")}
               </button>
             </div>
           )
@@ -5625,22 +5722,12 @@ function App() {
                         onTouchMove={endLongPress}
                         onTouchCancel={endLongPress}
                       >
-                        {message.replyTo && (() => {
-                          const quote = replyPreview(
-                            messages.find((item) => item.id === message.replyTo),
-                            message.replyPreview,
-                            t("messages.deletedParent")
-                          );
-                          return (
-                            <span className="reply-quote">
-                              <CornerDownRight size={11} />
-                              <span className="reply-quote-body">
-                                {quote.senderName && <strong>{quote.senderName}</strong>}
-                                <span>{quote.text}</span>
-                              </span>
-                            </span>
-                          );
-                        })()}
+                        {message.replyTo && (
+                          <ReplyQuote
+                            parent={messages.find((item) => item.id === message.replyTo)}
+                            preview={message.replyPreview}
+                          />
+                        )}
                         {showSender && <small className="sender-name">{message.senderName}</small>}
                         {message.kind === "text" ? (
                           <MessageText text={message.text} linksEnabled={linksEnabled && !selectionMode} />
@@ -5807,12 +5894,6 @@ function App() {
             onLocale={setLocale}
             termsAccepted={termsSatisfied}
             square={squareState}
-            onSquareConfig={(config) => {
-              squareMutate((state) => {
-                state.config = config;
-              });
-              setSquareError("");
-            }}
             onSquareNickname={(nickname) => {
               squareMutate((state) => {
                 if (!isValidNickname(nickname)) return;
@@ -5883,7 +5964,7 @@ function App() {
               {peerOnline
                 ? (peerIsAway ? t("friends.connectedAway") : t("friends.connectedActive"))
                 : `Last reached ${formatLastSeen(lastSeenOf(selectedFriend.id, selectedFriend.addedAt))}`}
-              {timedOutRemovalFriends.some((item) => item.id === selectedFriend.id) && <em>· 30+ days offline since request</em>}
+              {timedOutRemovalFriends.some((item) => item.id === selectedFriend.id) && <em>· {t("friends.timedOutNote")}</em>}
             </div>
             <div className="action-list">
               {selectedFriend.deleteRequest?.direction === "in" && (

@@ -25,10 +25,17 @@ function launchInFrame(target: HTMLIFrameElement) {
     return;
   }
 
-  // Production inlines the module; development keeps the Vite module URL.
-  const bootScript = moduleScript.src
-    ? `<script type="module" src="${moduleScript.src}"><\/script>`
-    : `<script type="module">${(moduleScript.textContent ?? "").replace(/<\/script/gi, "<\\/script")}<\/script>`;
+  // Production inlines the module; development keeps the Vite module URL. A
+  // non-http(s) URL (e.g. a crafted data:/javascript: one) is never trusted, and
+  // the inline copy is escaped so a future string inside the bundle cannot close
+  // the script element early.
+  const safeSrc = /^https?:\/\//i.test(moduleScript.src) ? moduleScript.src : "";
+  const inline = (moduleScript.textContent ?? "")
+    .replace(/<\/script/gi, "<\\/script")
+    .replace(/<!--/g, "<\\!--");
+  const bootScript = safeSrc
+    ? `<script type="module" src="${safeSrc.replace(/"/g, "&quot;")}"><\/script>`
+    : `<script type="module">${inline}<\/script>`;
   const styles = Array.from(document.head.querySelectorAll("style, link[rel='stylesheet']"))
     .map((node) => node.outerHTML)
     .join("");

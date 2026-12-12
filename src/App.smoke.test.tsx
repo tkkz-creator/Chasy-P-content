@@ -370,79 +370,120 @@ describe("Open Chat", () => {
 });
 
 describe("Public Square", () => {
-  it("explains how to switch on shared storage before it is configured", async () => {
+  const seedFriend = () => {
+    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    const me = stored.accounts[0];
+    const now = Date.now();
+    stored.friends[me.id] = [
+      {
+        id: "friend-1",
+        peerId: "peer-1",
+        nickname: "Yuki",
+        bio: "",
+        color: "#334455",
+        createdAt: now,
+        addedAt: now,
+        relation: "active",
+      },
+    ];
+    localStorage.setItem("chsyp-local-v1", JSON.stringify(stored));
+    return me;
+  };
+
+  const reopen = async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+  };
+
+  it("says the relay is paused when nothing is in front of the square", async () => {
     await act(async () => {
       root.render(<App />);
     });
     await flush();
     await createIdentity("tester");
-
     await click(findButton("Square"));
-    expect(document.body.textContent).toContain("Public Square");
-    expect(document.body.textContent).toContain("Shared storage is off for this identity");
 
-    // The empty state's button opens Settings, where the project URL goes.
-    await click(findButton("Enable shared storage"));
-    expect(document.body.textContent).toContain("Shared storage (optional)");
-    expect(document.body.textContent).toContain("Supabase project URL");
+    expect(document.body.textContent).toContain("Public Square");
+    expect(document.body.textContent).toContain("Relaying");
+    // No server and no settings screen is needed any more.
+    expect(document.body.textContent).not.toContain("Supabase");
+    expect(document.querySelector(".square-relay-config")).toBeFalsy();
   });
 
-  it("reads and posts through a configured project", async () => {
+  it("posts, keeps 500 entries and drops the oldest", async () => {
     await act(async () => {
       root.render(<App />);
     });
     await flush();
     await createIdentity("tester");
+    const me = seedFriend();
+    await reopen();
+    await click(findButton("Square"));
 
-    // Configure shared storage the way the settings dialog does.
-    await click(document.querySelector('[aria-label="Settings"]') as HTMLElement);
-    await setInput(
-      document.querySelector(".form-stack input.text-input") as HTMLInputElement,
-      "https://demo.supabase.co"
+    const composer = document.querySelector(".square-footer textarea") as HTMLTextAreaElement;
+    await setTextarea(composer, "hello square");
+    await click(document.querySelector(".square-footer .send-button") as HTMLElement);
+    expect(document.body.textContent).toContain("hello square");
+
+    // History is capped at 500 entries, oldest first out.
+    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    const posts = stored.square[me.id].posts as { id: string; sentAt: number; body: string }[];
+    expect(posts).toHaveLength(1);
+    posts.unshift(
+      ...Array.from({ length: 520 }, (_, index) => ({
+        id: `old-${index}`,
+        kind: "post",
+        nickname: "user9",
+        tag: "1111",
+        body: `old ${index}`,
+        replyTo: null,
+        senderHash: "other",
+        sentAt: index,
+        hops: 0,
+      }))
     );
-    const keyInput = Array.from(document.querySelectorAll<HTMLInputElement>(".form-stack input"))
-      .find((input) => input.type === "password") as HTMLInputElement;
-    await setInput(keyInput, "anon-key");
-    await click(findButton("Save"));
+    localStorage.setItem("chsyp-local-v1", JSON.stringify(stored));
+    await reopen();
+    await click(findButton("Square"));
 
-    const calls: { url: string; init: RequestInit }[] = [];
-    const fetchMock = async (url: string, init: RequestInit) => {
-      calls.push({ url: String(url), init });
-      if (init.method === "POST") {
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>[];
-        return {
-          ok: true,
-          json: async () => body.map((row, index) => ({ id: `row-${index}`, created_at: new Date().toISOString(), ...row })),
-        } as Response;
-      }
-      return { ok: true, json: async () => [] } as Response;
-    };
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
-    try {
-      await click(document.querySelector('.modal-header .icon-button') as HTMLElement);
-      await click(findButton("Square"));
-      await click(document.querySelector('[aria-label="Retry"]') as HTMLElement);
-      expect(calls[0].url).toContain("https://demo.supabase.co/rest/v1/chasyp");
-      expect(calls[0].url).toContain("room_code=eq.square");
+    const after = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    const trimmed = after.square[me.id].posts as { id: string }[];
+    expect(trimmed).toHaveLength(500);
+    expect(trimmed.some((post) => post.id === "old-0")).toBe(false);
+    expect(trimmed.at(-1)).toMatchObject({ body: "hello square" });
+  });
 
-      const composer = document.querySelector(".square-composer textarea") as HTMLTextAreaElement;
-      await setTextarea(composer, "hello square");
-      await click(findButton("Post"));
+  it("replies to a post in the square", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+    const me = seedFriend();
+    await reopen();
+    await click(findButton("Square"));
 
-      const post = calls.find((call) => call.init.method === "POST");
-      expect(post).toBeTruthy();
-      const payload = JSON.parse(String(post!.init.body)) as Record<string, unknown>[];
-      expect(payload[0].room_code).toBe("square");
-      expect(payload[0].body).toBe("hello square");
-      expect(String(payload[0].nickname)).toMatch(/^[A-Za-z0-9_]{3,12}$/);
-      expect(String(payload[0].tag)).toMatch(/^\d{4}$/);
-      // The post is rendered immediately, without waiting for the round trip.
-      expect(document.querySelectorAll(".square-post")).toHaveLength(1);
-      expect(document.body.textContent).toContain("hello square");
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
+    await setTextarea(document.querySelector(".square-footer textarea") as HTMLTextAreaElement, "parent post");
+    await click(document.querySelector(".square-footer .send-button") as HTMLElement);
+
+    await click(document.querySelector('[aria-label="Reply"]') as HTMLElement);
+    expect(document.querySelector(".composer-reply")).toBeTruthy();
+    const replyInput = document.querySelector(".square-reply-composer input") as HTMLInputElement;
+    await setInput(replyInput, "a reply");
+    await click(document.querySelector(".square-reply-composer .send-button") as HTMLElement);
+
+    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    const posts = stored.square[me.id].posts as { id: string; kind: string; body: string; replyTo: string | null }[];
+    const reply = posts.find((post) => post.body === "a reply")!;
+    expect(reply.kind).toBe("reply");
+    expect(reply.replyTo).toBe(posts.find((post) => post.body === "parent post")!.id);
+    expect(document.querySelector(".square-replies")?.textContent).toContain("a reply");
   });
 });
 

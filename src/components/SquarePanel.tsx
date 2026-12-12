@@ -1,17 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowLeft, CornerDownRight, MessageSquare, RefreshCw, Send } from "lucide-react";
+import { AlertTriangle, CornerDownRight, MessageSquare, Radio, Send, X } from "lucide-react";
 import { useT } from "../i18n/I18nProvider";
 import {
+  SQUARE_MAX_HOPS,
+  SQUARE_MESSAGE_LIMIT,
   SQUARE_POST_MAX,
-  SQUARE_REPLY_MAX,
+  SQUARE_REPLY_LIMIT,
   squareHandle,
   threadsFrom,
   type SquarePost,
 } from "../lib/square";
+import { previewText, type ReplyDraft } from "../lib/replies";
 
 /** Wall clock for a post, using the app locale. */
-function formatPostTime(iso: string, locale: string): string {
-  const at = Date.parse(iso);
+function formatPostTime(at: number, locale: string): string {
   if (!Number.isFinite(at)) return "";
   try {
     return new Intl.DateTimeFormat(locale, {
@@ -26,52 +28,50 @@ function formatPostTime(iso: string, locale: string): string {
 }
 
 export type SquarePanelProps = {
-  /** Posts cached locally; the panel never talks to the network itself. */
   posts: SquarePost[];
-  /** This device's handle in the square. */
   handle: string;
-  /** Shared storage is configured and switched on for this identity. */
-  configured: boolean;
-  busy: boolean;
-  error: string;
   mySenderHash: string;
-  onRefresh: () => void;
+  /** True while the relay is running (square on screen and the tab visible). */
+  relayActive: boolean;
   onPost: (body: string) => void;
   onReply: (parent: SquarePost, body: string) => void;
-  onOpenSettings: () => void;
   locale: string;
 };
 
 /**
- * The Public Square feed: one shared room, threaded replies, no member list.
- * Only posts are rendered here; loading and posting live in the app shell so
- * the transport can be swapped or disabled without touching this view.
+ * The Public Square: one shared room filled by the peer-to-peer bucket relay.
+ *
+ * It uses the same bubble layout as friend and group chats (`message-line`) so
+ * the whole app reads as one product, and it quotes its parent the same way.
  */
 export function SquarePanel({
   posts,
   handle,
-  configured,
-  busy,
-  error,
   mySenderHash,
-  onRefresh,
+  relayActive,
   onPost,
   onReply,
-  onOpenSettings,
   locale,
 }: SquarePanelProps) {
   const t = useT();
   const [draft, setDraft] = useState("");
-  const [replyTo, setReplyTo] = useState<SquarePost | null>(null);
-  const [replyDraft, setReplyDraft] = useState("");
-  const replyRef = useRef<HTMLInputElement | null>(null);
+  const [replyDraft, setReplyDraft] = useState<ReplyDraft | null>(null);
+  const [replyBody, setReplyBody] = useState("");
+  const feedRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
 
   const { roots, replies } = useMemo(() => threadsFrom(posts), [posts]);
+  const byId = useMemo(() => new Map(posts.map((post) => [post.id, post])), [posts]);
 
   useEffect(() => {
-    setReplyTo(null);
-    setReplyDraft("");
-  }, [configured]);
+    const node = feedRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [posts.length]);
+
+  useEffect(() => {
+    setReplyDraft(null);
+    setReplyBody("");
+  }, [handle]);
 
   const sendPost = () => {
     const body = draft.trim();
@@ -80,168 +80,189 @@ export function SquarePanel({
     setDraft("");
   };
 
-  const sendReply = () => {
-    const body = replyDraft.trim();
-    if (!body || !replyTo) return;
-    onReply(replyTo, body);
-    setReplyDraft("");
-    setReplyTo(null);
+  const beginReply = (post: SquarePost) => {
+    setReplyDraft({
+      messageId: post.id,
+      senderName: squareHandle(post),
+      text: previewText(post.body),
+      kind: post.kind,
+    });
+    setReplyBody("");
+    composerRef.current?.focus();
   };
 
-  if (!configured) {
-    return (
-      <div className="square-panel">
-        <header className="chat-header square-header">
-          <div className="group-avatar header-group"><MessageSquare size={18} /></div>
-          <div className="chat-heading">
-            <strong>{t("square.title")}</strong>
-            <small>{t("square.subtitle")}</small>
-          </div>
-          <button className="icon-button" onClick={onOpenSettings} aria-label={t("common.settings")}>
-            <AlertTriangle size={18} />
-          </button>
-        </header>
-        <div className="square-empty">
-          <MessageSquare size={34} />
-          <h3>{t("square.emptyTitle")}</h3>
-          <p>{t("square.connectRequired")}</p>
-          <button className="primary-button" onClick={onOpenSettings}>
-            {t("square.enable")}
-          </button>
-        </div>
-      </div>
-    );
-  }
+  /**
+   * Sends the quoted reply.
+   *
+   * If the parent vanished from the history while the user was typing, the text
+   * is still posted as a top-level entry instead of being dropped silently, and
+   * a reply to a reply climbs to the thread root so every thread stays one level
+   * deep and nothing ends up orphaned.
+   */
+  const sendReply = () => {
+    const body = replyBody.trim();
+    if (!body) return;
+    const cached = replyDraft ? byId.get(replyDraft.messageId) : undefined;
+    const parent = cached && cached.kind === "reply" && cached.replyTo
+      ? byId.get(cached.replyTo) ?? cached
+      : cached;
+    if (parent) onReply(parent, body);
+    else onPost(body);
+    setReplyBody("");
+    setReplyDraft(null);
+  };
 
   return (
     <div className="square-panel">
-      <header className="chat-header square-header">
+      <header className="chat-header">
         <div className="group-avatar header-group"><MessageSquare size={18} /></div>
         <div className="chat-heading">
-          <strong>{t("square.title")}</strong>
-          <small>{handle ? t("square.postingAs", { name: handle }) : t("square.subtitle")}</small>
+          <h1>{t("square.title")}</h1>
+          <p className={relayActive ? "online-copy" : ""}>
+            <Radio size={12} />{" "}
+            {relayActive
+              ? t("square.relayOn", { name: handle })
+              : t("square.relayPaused", { name: handle })}
+          </p>
         </div>
-        <button
-          className="icon-button"
-          onClick={onRefresh}
-          disabled={busy}
-          aria-label={t("common.retry")}
-          title={t("square.refresh")}
-        >
-          <RefreshCw size={17} className={busy ? "spinning" : ""} />
-        </button>
       </header>
 
-      <div className="square-rules-strip">
-        <AlertTriangle size={14} />
+      <div className="oc-rules-strip square-rules-strip" role="note">
+        <AlertTriangle size={12} />
         <span>{t("square.rulesBody")}</span>
       </div>
 
-      {error && <p className="square-error danger-text">{error}</p>}
-
-      <div className="square-feed">
-        {posts.length === 0 && (
-          <div className="square-empty">
-            <MessageSquare size={30} />
-            <h3>{t("square.emptyTitle")}</h3>
+      <div className="message-scroll square-feed" ref={feedRef}>
+        {roots.length === 0 && (
+          <div className="conversation-intro">
+            <div className="group-avatar intro-group"><MessageSquare size={26} /></div>
+            <h2>{t("square.emptyTitle")}</h2>
             <p>{t("square.emptyBody")}</p>
           </div>
         )}
         {roots.map((post) => {
           const thread = replies[post.id] ?? [];
-          const mine = post.senderHash && post.senderHash === mySenderHash;
+          const mine = !!post.senderHash && post.senderHash === mySenderHash;
           return (
-            <article key={post.id} className="square-post">
-              <header>
-                <strong className="square-handle">{squareHandle(post)}</strong>
-                {mine && <em className="oc-you">{t("common.you")}</em>}
-                <time>{formatPostTime(post.createdAt, locale)}</time>
-              </header>
-              <p className="square-body">{post.body}</p>
-              <div className="square-post-actions">
-                <button
-                  className="text-button"
-                  onClick={() => {
-                    setReplyTo(post);
-                    setReplyDraft("");
-                    setTimeout(() => replyRef.current?.focus(), 0);
-                  }}
-                >
-                  <CornerDownRight size={14} />
-                  {thread.length > 0 ? t("square.replies", { count: thread.length }) : t("square.reply")}
-                </button>
+            <div key={post.id} className="square-thread-block">
+              <div className={`message-line ${mine ? "mine" : ""}`}>
+                <div className="message-bubble">
+                  <small className="sender-name square-handle">{squareHandle(post)}</small>
+                  <p className="message-body">
+                    {post.body}
+                  </p>
+                  <small className="message-meta">
+                    {formatPostTime(post.sentAt, locale)}
+                    {post.hops > 0 && <span>· {t("square.hops", { count: post.hops })}</span>}
+                    <button
+                      className="copy-msg-btn"
+                      onClick={() => beginReply(post)}
+                      aria-label={t("square.replyAction")}
+                      title={t("square.replyAction")}
+                    >
+                      <CornerDownRight size={11} />
+                    </button>
+                  </small>
+                </div>
               </div>
 
               {thread.length > 0 && (
-                <ul className="square-thread">
+                <ul className="square-replies">
                   {thread.map((reply) => (
-                    <li key={reply.id}>
-                      <header>
-                        <strong className="square-handle">{squareHandle(reply)}</strong>
-                        {reply.senderHash === mySenderHash && (
-                          <em className="oc-you">{t("common.you")}</em>
-                        )}
-                        <time>{formatPostTime(reply.createdAt, locale)}</time>
-                      </header>
-                      <p className="square-body">{reply.body}</p>
+                    <li key={reply.id} className={`message-line ${reply.senderHash === mySenderHash ? "mine" : ""} reply`}>
+                      <div className="message-bubble">
+                        <small className="sender-name square-handle">{squareHandle(reply)}</small>
+                        <p className="message-body">{reply.body}</p>
+                        <small className="message-meta">{formatPostTime(reply.sentAt, locale)}</small>
+                      </div>
                     </li>
                   ))}
                 </ul>
               )}
-
-              {replyTo?.id === post.id && (
-                <div className="square-reply-box">
-                  <input
-                    ref={replyRef}
-                    className="text-input"
-                    value={replyDraft}
-                    maxLength={SQUARE_REPLY_MAX}
-                    placeholder={t("square.replyPlaceholder", { name: handle })}
-                    onChange={(event) => setReplyDraft(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") {
-                        event.preventDefault();
-                        sendReply();
-                      }
-                      if (event.key === "Escape") setReplyTo(null);
-                    }}
-                  />
-                  <button className="primary-button small" onClick={sendReply} disabled={!replyDraft.trim() || busy}>
-                    <Send size={14} /> {t("square.reply")}
-                  </button>
-                  <button className="text-button" onClick={() => setReplyTo(null)}>
-                    <ArrowLeft size={13} /> {t("common.cancel")}
-                  </button>
-                </div>
-              )}
-            </article>
+            </div>
           );
         })}
       </div>
 
-      <div className="square-composer">
-        <textarea
-          className="text-input"
-          rows={2}
-          value={draft}
-          maxLength={SQUARE_POST_MAX}
-          placeholder={t("square.placeholder", { name: handle })}
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey) {
-              event.preventDefault();
-              sendPost();
-            }
-          }}
-        />
-        <div className="square-composer-actions">
-          <span className="char-count">
-            {draft.length}/{SQUARE_POST_MAX}
-          </span>
-          <button className="primary-button small" onClick={sendPost} disabled={!draft.trim() || busy}>
-            <Send size={14} /> {t("square.post")}
+      <div className="square-footer">
+        {replyDraft && (
+          <div className="composer-reply">
+            <CornerDownRight size={13} />
+            <span className="composer-reply-copy">
+              <strong>{replyDraft.senderName}</strong>
+              <span>{replyDraft.text}</span>
+            </span>
+            <button
+              type="button"
+              className="icon-button tiny"
+              onClick={() => { setReplyDraft(null); setReplyBody(""); }}
+              aria-label={t("messages.cancelReply")}
+              title={t("messages.cancelReply")}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+        <div className="composer">
+          <div className="composer-field">
+            <textarea
+              ref={composerRef}
+              rows={1}
+              value={draft}
+              maxLength={SQUARE_POST_MAX}
+              placeholder={t("square.placeholder", { name: handle })}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  sendPost();
+                }
+              }}
+            />
+            <span className={draft.length >= SQUARE_POST_MAX ? "at-limit" : ""}>
+              {draft.length}/{SQUARE_POST_MAX}
+            </span>
+          </div>
+          <button
+            className="send-button"
+            disabled={!draft.trim()}
+            onClick={sendPost}
+            aria-label={t("square.post")}
+          >
+            <Send size={18} />
           </button>
         </div>
+        {replyDraft && (
+          <div className="composer square-reply-composer">
+            <div className="composer-field">
+              <input
+                value={replyBody}
+                maxLength={SQUARE_REPLY_LIMIT}
+                placeholder={t("square.replyPlaceholder", { name: handle })}
+                onChange={(event) => setReplyBody(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    sendReply();
+                  }
+                  if (event.key === "Escape") {
+                    setReplyDraft(null);
+                    setReplyBody("");
+                  }
+                }}
+              />
+              <span className={replyBody.length >= SQUARE_REPLY_LIMIT ? "at-limit" : ""}>
+                {replyBody.length}/{SQUARE_REPLY_LIMIT}
+              </span>
+            </div>
+            <button className="send-button" disabled={!replyBody.trim()} onClick={sendReply} aria-label={t("square.reply")}>
+              <Send size={18} />
+            </button>
+          </div>
+        )}
+        <p className="square-footnote">
+          {t("square.relayFootnote", { max: SQUARE_MESSAGE_LIMIT, hops: SQUARE_MAX_HOPS })}
+        </p>
       </div>
     </div>
   );

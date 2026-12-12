@@ -1,158 +1,81 @@
 /**
- * Public Square transport.
+ * Public Square, peer-to-peer.
  *
- * The square is one shared room that anyone running Chasy P can read and post
- * in. Unlike Open Chat it does not need both peers online at the same time, so
- * it needs somewhere to leave a message: a single table in a Supabase project
- * that the user configures in Settings. Nothing is uploaded anywhere until the
- * user turns it on, and this module never runs when shared storage is off.
+ * The square is one shared room that everybody can post in, but it has no server
+ * and no database: posts travel through the same neighbour links friend chats
+ * use, like a bucket relay. A post is handed to every connected friend, and each
+ * of them hands it on to *their* friends, until everybody has seen it.
  *
- * Everything network-facing lives here so the pure rules stay testable and the
- * app only deals with plain `SquarePost` values.
+ * That means the square only moves while you have Chasy P open with the square
+ * in view — see `bucketRelayActive`. While you are reading a friend chat, the
+ * relay is paused and posts wait in memory until you come back.
+ *
+ * Everything here is pure so the merge, the history cap and the relay rules can
+ * be tested without a browser.
  */
 
-export const SQUARE_ROOM_CODE = "square";
+/** One shared room id; the square is not discoverable, it is simply "the" room. */
+export const SQUARE_ROOM_ID = "square";
 export const SQUARE_POST_MAX = 500;
-export const SQUARE_REPLY_MAX = 300;
+/** Replies are shorter: they sit inside a thread. */
+export const SQUARE_REPLY_LIMIT = 300;
 export const SQUARE_NICKNAME_MAX = 12;
 export const SQUARE_TAG_DIGITS = 4;
-export const SQUARE_PAGE_SIZE = 50;
-export const SQUARE_TABLE = "chasyp";
 
-export type SquareConfig = {
-  /** Project URL, e.g. https://abcd.supabase.co. No trailing slash. */
-  url: string;
-  /** Supabase anon (publishable) key. Safe to keep in localStorage. */
-  anonKey: string;
-};
+/** The square keeps 500 entries; the oldest ones are dropped first. */
+export const SQUARE_MESSAGE_LIMIT = 500;
+
+/**
+ * How far a post travels: 2 hops is "me → my friend → their friend", which
+ * covers a friend-of-a-friend without flooding the whole network.
+ */
+export const SQUARE_MAX_HOPS = 2;
+
+/** How many times one device may pass the same post on. */
+export const SQUARE_MAX_RELAY_COPIES = 4;
+
+/**
+ * Bounds on the in-memory relay buffers, so a chatty network cannot grow the
+ * heap without limit while the square is closed.
+ */
+export const SQUARE_INBOX_LIMIT = 600;
+export const SQUARE_SEEN_LIMIT = 4000;
+export const SQUARE_QUEUE_LIMIT = 200;
 
 export type SquarePost = {
   id: string;
-  roomCode: string;
   kind: "post" | "reply";
   nickname: string;
   tag: string;
   body: string;
+  /** Id of the post this answers, or null for a top-level post. */
   replyTo: string | null;
+  /** Hashed author id — the preimage never leaves the device. */
   senderHash: string;
-  clientId: string;
-  createdAt: string;
+  sentAt: number;
+  /** Hop count when this copy was received; 0 for own posts. */
+  hops: number;
 };
 
-export type SquareRow = {
-  id?: string;
-  room_code?: string;
-  kind?: string;
-  nickname?: string;
-  tag?: string;
-  body?: string;
-  reply_to?: string | null;
-  sender_hash?: string;
-  client_id?: string;
-  created_at?: string;
-  deleted_at?: string | null;
+export type SquareRelay = {
+  /** Posts heard from neighbours but not shown yet (square closed). */
+  inbox: SquarePost[];
+  /** Everything this device has already handled, oldest first. */
+  seen: string[];
+  /** Copies this device still has to hand on, counted per post id. */
+  relayCopies: Record<string, number>;
 };
 
-/** Trims a pasted project URL and rejects anything that is not https. */
-export function normalizeSquareUrl(input: string): string {
-  const value = input.trim().replace(/\/+$/, "");
-  if (!value) return "";
-  // Reject any scheme other than https: the anon key travels in every request.
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value) && !/^https:\/\//i.test(value)) return "";
-  const withScheme = /^https:\/\//i.test(value) ? value : `https://${value}`;
-  if (!/^https:\/\/[^\s/]+/i.test(withScheme)) return "";
-  return withScheme;
-}
+export type SquareHandle = { nickname: string; tag: string };
 
-export function isSquareConfigured(config: SquareConfig | null | undefined): boolean {
-  return !!config && !!normalizeSquareUrl(config.url) && !!config.anonKey.trim();
-}
+export const emptySquareRelay = (): SquareRelay => ({ inbox: [], seen: [], relayCopies: {} });
 
-const isSafeKey = (value: string) => /^[A-Za-z0-9_\-.]+$/.test(value);
-
-/** Headers for PostgREST; the anon key is a JWT, so never log these. */
-export function squareHeaders(config: SquareConfig): Record<string, string> {
-  return {
-    apikey: config.anonKey.trim(),
-    Authorization: `Bearer ${config.anonKey.trim()}`,
-    "Content-Type": "application/json",
-  };
-}
-
-export function buildReadUrl(config: SquareConfig, roomCode = SQUARE_ROOM_CODE): string {
-  const base = normalizeSquareUrl(config.url);
-  const params = [
-    `room_code=eq.${encodeURIComponent(roomCode)}`,
-    "deleted_at=is.null",
-    "select=id,room_code,kind,nickname,tag,body,reply_to,sender_hash,client_id,created_at",
-    "order=created_at.asc",
-    `limit=${SQUARE_PAGE_SIZE}`,
-  ];
-  return `${base}/rest/v1/${SQUARE_TABLE}?${params.join("&")}`;
-}
-
-export function buildInsertUrl(config: SquareConfig): string {
-  const base = normalizeSquareUrl(config.url);
-  // `return=representation` lets the caller show the row immediately; the
-  // client_id uniqueness constraint makes retries safe.
-  return `${base}/rest/v1/${SQUARE_TABLE}?select=id,room_code,kind,nickname,tag,body,reply_to,sender_hash,client_id,created_at&on_conflict=client_id`;
-}
-
-/**
- * Rewrites a raw row into a post. Returns null for rows that are malformed or
- * that are not part of the square, so a poisoned row cannot break the feed.
- */
-export function rowToPost(row: SquareRow): SquarePost | null {
-  if (!row || typeof row !== "object") return null;
-  if (row.deleted_at) return null;
-  const body = typeof row.body === "string" ? row.body.slice(0, SQUARE_POST_MAX) : "";
-  const clientId = typeof row.client_id === "string" ? row.client_id : "";
-  if (!body || !clientId) return null;
-  const nickname = (row.nickname ?? "").slice(0, SQUARE_NICKNAME_MAX);
-  const tag = (row.tag ?? "").replace(/\D/g, "").slice(0, SQUARE_TAG_DIGITS);
-  return {
-    id: row.id ?? clientId,
-    roomCode: row.room_code ?? SQUARE_ROOM_CODE,
-    kind: row.kind === "reply" ? "reply" : "post",
-    nickname: isSafeKey(nickname) ? nickname : "user",
-    tag: tag || "0000",
-    body,
-    replyTo: row.reply_to ?? null,
-    senderHash: row.sender_hash ?? "",
-    clientId,
-    createdAt: row.created_at ?? new Date(0).toISOString(),
-  };
-}
-
-/** `user1#4821` for a square post. */
-export function squareHandle(post: Pick<SquarePost, "nickname" | "tag">): string {
-  return `${post.nickname}#${post.tag}`;
-}
-
-/**
- * Threads posts by their parent. Replies whose parent is missing (deleted, or
- * further back than the page) are dropped from the thread map rather than
- * shown at the top level, which would read as a reply to nothing.
- */
-export function threadsFrom(posts: SquarePost[]): {
-  roots: SquarePost[];
-  replies: Record<string, SquarePost[]>;
-} {
-  const roots: SquarePost[] = [];
-  const replies: Record<string, SquarePost[]> = {};
-  const byId = new Map(posts.map((post) => [post.id, post]));
-  for (const post of posts) {
-    if (post.kind === "post" || !post.replyTo || !byId.has(post.replyTo)) {
-      if (post.kind === "post") roots.push(post);
-      continue;
-    }
-    (replies[post.replyTo] ??= []).push(post);
-  }
-  roots.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-  for (const key of Object.keys(replies)) {
-    replies[key].sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
-  }
-  return { roots, replies };
+/** `user1#4821` */
+export function squareHandle(handle: SquareHandle | null | undefined): string {
+  if (!handle) return "";
+  const nickname = handle.nickname.slice(0, SQUARE_NICKNAME_MAX);
+  const tag = handle.tag.replace(/\D/g, "").slice(0, SQUARE_TAG_DIGITS) || "0000";
+  return `${nickname}#${tag}`;
 }
 
 /** Short, stable id for a sender; the preimage never leaves the device. */
@@ -165,30 +88,189 @@ export function senderHash(seed: string): string {
   return (hash >>> 0).toString(36).padStart(7, "0");
 }
 
-export const SQUARE_SQL = `-- Run once in the Supabase SQL editor.
-create table if not exists public.chasyp (
-  id uuid primary key default gen_random_uuid(),
-  room_code text not null default 'square',
-  kind text not null default 'msg' check (kind in ('msg', 'reply')),
-  nickname varchar(12) not null default 'user',
-  tag char(4) not null default '0000',
-  body text not null,
-  reply_to uuid null references public.chasyp (id) on delete cascade,
-  sender_hash text not null,
-  client_id text not null unique,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now(),
-  deleted_at timestamptz null,
-  payload jsonb not null default '{}'::jsonb
-);
+const text = (value: unknown, max: number): string =>
+  typeof value === "string" ? value.slice(0, max) : "";
 
-alter table public.chasyp enable row level security;
+/**
+ * Coerces an untrusted post (from the wire, or from older local storage) into a
+ * safe one. Returns null when there is nothing usable, so one bad packet can
+ * never break the feed.
+ */
+export function normalizeSquarePost(input: unknown): SquarePost | null {
+  if (!input || typeof input !== "object") return null;
+  const record = input as Record<string, unknown>;
+  const id = text(record.id, 80);
+  const body = text(record.body, SQUARE_POST_MAX);
+  if (!id || !body.trim()) return null;
+  const kind = record.kind === "reply" ? "reply" : "post";
+  const nickname = text(record.nickname, SQUARE_NICKNAME_MAX) || "user";
+  const tag = text(record.tag, 8).replace(/\D/g, "").slice(0, SQUARE_TAG_DIGITS) || "0000";
+  const sentAt = typeof record.sentAt === "number" && Number.isFinite(record.sentAt)
+    ? Math.floor(record.sentAt)
+    : Date.now();
+  const hopsRaw = typeof record.hops === "number" ? Math.floor(record.hops) : 0;
+  const replyTo = typeof record.replyTo === "string" && record.replyTo ? record.replyTo.slice(0, 80) : null;
+  return {
+    id,
+    kind: replyTo ? "reply" : kind,
+    nickname: /^[A-Za-z0-9_]+$/.test(nickname) ? nickname : "user",
+    tag,
+    body,
+    replyTo,
+    senderHash: text(record.senderHash, 40),
+    sentAt,
+    hops: Math.min(Math.max(hopsRaw, 0), SQUARE_MAX_HOPS),
+  };
+}
 
-create policy "square read" on public.chasyp
-  for select using (deleted_at is null);
+/**
+ * Merges incoming posts into the history.
+ *
+ * De-duplicates by id, keeps the order stable by send time, and drops the oldest
+ * entries once the history is longer than `limit` — the square shows the newest
+ * 500 and forgets the rest.
+ */
+export function mergeSquarePosts(
+  current: SquarePost[],
+  incoming: SquarePost[],
+  limit = SQUARE_MESSAGE_LIMIT
+): SquarePost[] {
+  const byId = new Map<string, SquarePost>();
+  for (const post of current) byId.set(post.id, post);
+  for (const post of incoming) {
+    const existing = byId.get(post.id);
+    // A post we already know never gets replaced: the first copy is the one the
+    // author signed, later copies only differ in hop count.
+    if (!existing) byId.set(post.id, post);
+  }
+  const merged = Array.from(byId.values()).sort((a, b) => a.sentAt - b.sentAt);
+  return merged.length > limit ? merged.slice(merged.length - limit) : merged;
+}
 
-create policy "square insert" on public.chasyp
-  for insert with check (char_length(body) between 1 and 500);
+/** True when this post should still be handed on by this device. */
+export function shouldRelay(post: SquarePost, relay: SquareRelay): boolean {
+  if (post.hops >= SQUARE_MAX_HOPS) return false;
+  if ((relay.relayCopies[post.id] ?? 0) >= SQUARE_MAX_RELAY_COPIES) return false;
+  return true;
+}
 
-create policy "square soft delete" on public.chasyp
-  for update using (true) with check (true);`;
+/** The counter slot for a post, opened when the post is accepted. */
+export const RELAY_COPIES_IDLE = 1;
+
+/** True when this device may carry a freshly accepted post (counters are pre-opened). */
+export function canCarry(relay: SquareRelay, postId: string): boolean {
+  return (relay.relayCopies[postId] ?? RELAY_COPIES_IDLE) < SQUARE_MAX_RELAY_COPIES;
+}
+
+/** The copy this device hands to a neighbour. */
+export function relayCopy(post: SquarePost): SquarePost {
+  return { ...post, hops: post.hops + 1 };
+}
+
+/** Records one relay copy, keeping the per-post counters bounded. */
+export function noteRelay(relay: SquareRelay, postId: string): SquareRelay {
+  const next = { ...relay.relayCopies, [postId]: (relay.relayCopies[postId] ?? 0) + 1 };
+  const keys = Object.keys(next);
+  if (keys.length > SQUARE_SEEN_LIMIT) {
+    for (const key of keys.slice(0, keys.length - SQUARE_SEEN_LIMIT)) delete next[key];
+  }
+  return { ...relay, relayCopies: next };
+}
+
+/**
+ * Whether the bucket relay may run right now.
+ *
+ * The square only relays while it is the thing on screen: another chat in front
+ * of it pauses the relay, and opening the square again resumes it. `visible`
+ * covers the browser tab being hidden or the window losing focus.
+ */
+export function bucketRelayActive(input: {
+  squareOpen: boolean;
+  visible: boolean;
+  activeConversationId: string;
+}): boolean {
+  return input.squareOpen && input.visible && input.activeConversationId === SQUARE_ROOM_ID;
+}
+
+/**
+ * Applies the relay pause/resume to a queue: while paused nothing is taken out
+ * of the inbox, and nothing new is accepted beyond the buffer limit.
+ */
+export function queueSquarePosts(relay: SquareRelay, posts: SquarePost[]): SquareRelay {
+  const known = new Set(relay.seen);
+  const inbox = relay.inbox.slice();
+  for (const post of posts) {
+    if (known.has(post.id) || inbox.some((item) => item.id === post.id)) continue;
+    inbox.push(post);
+  }
+  return {
+    ...relay,
+    inbox: inbox.length > SQUARE_INBOX_LIMIT ? inbox.slice(inbox.length - SQUARE_INBOX_LIMIT) : inbox,
+  };
+}
+
+/**
+ * Opens the relay slot for posts this device is about to carry, so the copy
+ * budget and the `seen` list stay one operation.
+ */
+export function gateFor(relay: SquareRelay, ids: string[]): SquareRelay {
+  const seen = [...relay.seen];
+  const known = new Set(seen);
+  const relayCopies = { ...relay.relayCopies };
+  for (const id of ids) {
+    if (!known.has(id)) { known.add(id); seen.push(id); }
+    if (relayCopies[id] === undefined) relayCopies[id] = RELAY_COPIES_IDLE;
+  }
+  const keys = Object.keys(relayCopies);
+  if (keys.length > SQUARE_SEEN_LIMIT) {
+    for (const key of keys.slice(0, keys.length - SQUARE_SEEN_LIMIT)) delete relayCopies[key];
+  }
+  return {
+    ...relay,
+    seen: seen.length > SQUARE_SEEN_LIMIT ? seen.slice(seen.length - SQUARE_SEEN_LIMIT) : seen,
+    relayCopies,
+  };
+}
+
+/** Marks posts as handled, keeping the seen list bounded and newest-last. */
+export function markSeen(relay: SquareRelay, ids: string[]): SquareRelay {
+  const seen = [...relay.seen];
+  const known = new Set(seen);
+  for (const id of ids) if (!known.has(id)) { known.add(id); seen.push(id); }
+  return {
+    ...relay,
+    seen: seen.length > SQUARE_SEEN_LIMIT ? seen.slice(seen.length - SQUARE_SEEN_LIMIT) : seen,
+  };
+}
+
+/** Drains the inbox (called when the square becomes visible again). */
+export function drainInbox(relay: SquareRelay): { relay: SquareRelay; posts: SquarePost[] } {
+  // Everything goes in one pass: `queueSquarePosts` already bounds the inbox, so
+  // taking a fixed slice here would silently lose the overflow forever.
+  const posts = relay.inbox;
+  const drained = new Set(posts.map((item) => item.id));
+  return {
+    relay: { ...relay, inbox: relay.inbox.filter((item) => !drained.has(item.id)) },
+    posts,
+  };
+}
+
+/** Threads posts by their parent; orphans stay visible as top-level posts. */
+export function threadsFrom(posts: SquarePost[]): {
+  roots: SquarePost[];
+  replies: Record<string, SquarePost[]>;
+} {
+  const byId = new Set(posts.map((post) => post.id));
+  const roots: SquarePost[] = [];
+  const replies: Record<string, SquarePost[]> = {};
+  for (const post of posts) {
+    if (post.kind === "post" || !post.replyTo || !byId.has(post.replyTo)) {
+      roots.push(post);
+      continue;
+    }
+    (replies[post.replyTo] ??= []).push(post);
+  }
+  roots.sort((a, b) => b.sentAt - a.sentAt);
+  for (const key of Object.keys(replies)) replies[key].sort((a, b) => a.sentAt - b.sentAt);
+  return { roots, replies };
+}

@@ -34,6 +34,10 @@ export type OpenChatMessage = {
    * Chasy P account nickname.
    */
   senderName?: string;
+  /** Id of the message this one quotes, for the inline reply preview. */
+  replyTo?: string;
+  /** Snapshot of the quoted author and text, so the quote survives deletion. */
+  replyPreview?: { senderName: string; text: string };
   text: string;
   kind: OpenChatMessageKind;
   sentAt: number;
@@ -164,6 +168,14 @@ export function normalizeMessage(value: unknown): OpenChatMessage | null {
     seatId: text(record.seatId, 80),
     userNumber: num(record.userNumber),
     senderName: text(record.senderName, 40) || undefined,
+    replyTo: text(record.replyTo, 80) || undefined,
+    replyPreview:
+      record.replyPreview && typeof record.replyPreview === "object"
+        ? {
+            senderName: text((record.replyPreview as Record<string, unknown>).senderName, 40),
+            text: text((record.replyPreview as Record<string, unknown>).text, 200),
+          }
+        : undefined,
     text: text(record.text, 2000),
     kind,
     sentAt: num(record.sentAt),
@@ -178,6 +190,49 @@ export function appendOpenMessage(
   if (current.some((item) => item.id === message.id)) return current;
   const next = [...current, message].sort((a, b) => a.sentAt - b.sentAt);
   return next.length > OPEN_CHAT_MESSAGE_LIMIT ? next.slice(-OPEN_CHAT_MESSAGE_LIMIT) : next;
+}
+
+/**
+ * Coerces a message that arrived over the wire (or from old storage).
+ *
+ * Neighbours are untrusted: without this an oversized text, a non-numeric
+ * timestamp or a nested object in `replyPreview` would reach React state and the
+ * history cap would count junk. Returns null when there is nothing usable.
+ */
+export function normalizeOpenChatMessage(
+  input: unknown,
+  roomId: string
+): OpenChatMessage | null {
+  if (!input || typeof input !== "object") return null;
+  const record = input as Record<string, unknown>;
+  const id = text(record.id, 80);
+  if (!id) return null;
+  const kind: OpenChatMessageKind = record.kind === "system" ? "system" : "text";
+  const replyPreviewRaw =
+    record.replyPreview && typeof record.replyPreview === "object"
+      ? (record.replyPreview as Record<string, unknown>)
+      : null;
+  const replyPreview = replyPreviewRaw
+    ? (() => {
+        const senderName = text(replyPreviewRaw.senderName, 40);
+        const quoted = text(replyPreviewRaw.text, 200);
+        return senderName || quoted ? { senderName, text: quoted } : undefined;
+      })()
+    : undefined;
+  return {
+    id,
+    roomId: text(record.roomId, 80) || roomId,
+    seatId: text(record.seatId, 80),
+    userNumber: num(record.userNumber),
+    senderName: text(record.senderName, 40) || undefined,
+    replyTo: text(record.replyTo, 80) || undefined,
+    replyPreview,
+    text: text(record.text, 2000),
+    kind,
+    sentAt: typeof record.sentAt === "number" && Number.isFinite(record.sentAt)
+      ? Math.floor(record.sentAt)
+      : Date.now(),
+  };
 }
 
 export function normalizeOpenChatState(input: unknown): OpenChatState {
