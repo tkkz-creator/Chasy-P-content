@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { AlertTriangle, CornerDownRight, MessageSquare, Radio, Send, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, CornerDownRight, MessageSquare, Radio, Send, X } from "lucide-react";
+import { SquareArt } from "./Illustrations";
 import { useT } from "../i18n/I18nProvider";
 import {
   SQUARE_MAX_HOPS,
@@ -10,6 +11,7 @@ import {
   type SquarePost,
 } from "../lib/square";
 import { previewText, type ReplyDraft } from "../lib/replies";
+import { useAutoGrow } from "../lib/useAutoGrow";
 
 /** Wall clock for a post, using the app locale. */
 function formatPostTime(at: number, locale: string): string {
@@ -35,6 +37,8 @@ export type SquarePanelProps = {
   onPost: (body: string) => void;
   onReply: (parent: SquarePost, body: string) => void;
   locale: string;
+  /** Leaves the Plaza on a narrow screen, back to the section list. */
+  onBack?: () => void;
 };
 
 /**
@@ -51,6 +55,7 @@ export function SquarePanel({
   onPost,
   onReply,
   locale,
+  onBack,
 }: SquarePanelProps) {
   const t = useT();
   const [draft, setDraft] = useState("");
@@ -59,6 +64,8 @@ export function SquarePanel({
   const feedRef = useRef<HTMLDivElement | null>(null);
   // One composer serves both modes, so the ref has to accept either element.
   const composerRef = useRef<HTMLTextAreaElement | HTMLInputElement | null>(null);
+  // The post field grows with the draft, like the friend and Open Chat ones.
+  useAutoGrow(composerRef as RefObject<HTMLTextAreaElement | null>, draft, 120);
 
   const { roots, replies } = useMemo(() => threadsFrom(posts), [posts]);
   const byId = useMemo(() => new Map(posts.map((post) => [post.id, post])), [posts]);
@@ -126,6 +133,11 @@ export function SquarePanel({
   return (
     <div className="square-panel">
       <header className="chat-header">
+        {onBack && (
+          <button className="icon-button mobile-back" onClick={onBack} aria-label={t("messages.backToList")}>
+            <ArrowLeft size={20} />
+          </button>
+        )}
         <div className="group-avatar header-group"><MessageSquare size={18} /></div>
         <div className="chat-heading">
           <h1>{t("square.title")}</h1>
@@ -146,7 +158,7 @@ export function SquarePanel({
       <div className="message-scroll square-feed" ref={feedRef}>
         {roots.length === 0 && (
           <div className="conversation-intro">
-            <div className="group-avatar intro-group"><MessageSquare size={26} /></div>
+            <div className="intro-art"><SquareArt size={96} /></div>
             <h2>{t("square.emptyTitle")}</h2>
             <p>{t("square.emptyBody")}</p>
           </div>

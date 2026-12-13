@@ -11,6 +11,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import Peer, { type DataConnection } from "peerjs";
 import { Modal, ModalHeader } from "./components/Modal";
 import { TermsDialog } from "./components/TermsDialog";
+import { BroadcastArt, ConversationArt, InviteArt } from "./components/Illustrations";
 import { SquarePanel } from "./components/SquarePanel";
 import {
   OpenChatLobby,
@@ -91,6 +92,13 @@ import {
   type ReplyDraft,
   type ReplyPreview,
 } from "./lib/replies";
+import {
+  FRIEND_CODE_LENGTH,
+  TRANSFER_CODE_LENGTH,
+  isValidCode,
+  makeCode,
+  normalizeCode,
+} from "./lib/codes";
 import { LOCALES, LOCALE_LABELS, type Locale } from "./i18n";
 import { tGlobal } from "./i18n";
 import {
@@ -788,12 +796,6 @@ function loadShowFriendIcons(): boolean {
   return stored === null ? true : stored === "1";
 }
 
-function makeCode() {
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-  const values = crypto.getRandomValues(new Uint8Array(6));
-  return Array.from(values, (value) => alphabet[value % alphabet.length]).join("");
-}
-
 type TextPart = { kind: "text"; value: string } | { kind: "link"; href: string; label: string };
 
 function linkifyText(text: string): TextPart[] {
@@ -1190,9 +1192,6 @@ function Onboarding({
             <button className="text-button back-button" onClick={() => setStep("profile")}><ArrowLeft size={16} /> {t("common.back")}</button>
             <div className="step-indicator"><span className="active" /> <span className="active" /></div>
             <p className="overline warning"><Shield size={14} /> {t("onboarding.beforeOverline")}</p>
-            <button className="text-button terms-link" onClick={() => setShowTerms(true)}>
-              <ScrollText size={14} /> Read the full Terms of Service
-            </button>
             <h1>{t("onboarding.beforeTitle")}</h1>
             <p className="setup-support">{t("onboarding.beforeSupport")}</p>
             <div className="consent-list">
@@ -1227,6 +1226,15 @@ function Onboarding({
                 <small>{t("onboarding.termsDetail")}</small>
               </span>
             </label>
+            {/*
+              The Terms must be reachable on first use. The link sits directly
+              under the consent it belongs to (it used to be a hard-coded
+              English button above the heading, outside the section a reader
+              looks at when ticking the box).
+            */}
+            <button className="text-button terms-link" onClick={() => setShowTerms(true)}>
+              <ScrollText size={14} /> {t("terms.readFull")}
+            </button>
             <div className="setup-actions two-up consent-actions">
               <button className="secondary-button" onClick={restart}>{t("onboarding.disagree")}</button>
               <button
@@ -1333,7 +1341,7 @@ function AddFriendDialog({
         <div className="invite-content">
           <p className="small-label">{t("add.temporary")}</p>
           <div className="invite-code">
-            {inviteCode || "------"}
+            {inviteCode || "·".repeat(FRIEND_CODE_LENGTH)}
             <button className="icon-button" disabled={!inviteCode} onClick={() => onCopy(inviteCode, t("toast.codeCopied"))} aria-label={t("common.copyCode")}><Copy size={18} /></button>
           </div>
           <p className="invite-status"><span className={inviteCode ? "pulse-dot" : ""} />{inviteStatus || t("add.opening")}</p>
@@ -1350,11 +1358,21 @@ function AddFriendDialog({
             id="invite-code"
             className="code-input"
             value={code}
-            onChange={(event) => setCode(event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6))}
+            onChange={(event) => setCode(normalizeCode(event.target.value, "friend"))}
             placeholder={t("field.codePlaceholder")}
+            inputMode="text"
+            autoComplete="off"
+            autoCapitalize="characters"
+            spellCheck={false}
+            maxLength={FRIEND_CODE_LENGTH}
             autoFocus
           />
-          <button className="primary-button wide" disabled={code.length !== 6}>{t("add.connect")}</button>
+          <button
+            className="primary-button wide"
+            disabled={!isValidCode(code, "friend")}
+          >
+            {t("add.connect")}
+          </button>
           {inviteStatus && <p className="invite-status centered">{inviteStatus}</p>}
         </form>
       )}
@@ -1655,7 +1673,7 @@ function TransferDialog({
 
     const open = (attempt: number) => {
       if (cancelled || attempt > 4) return;
-      const next = makeCode();
+      const next = makeCode("transfer");
       setCode(next);
       const peer = new Peer(`${TRANSFER_PREFIX}${next}`, { debug: 0 });
       peerRef.current = peer;
@@ -1798,7 +1816,7 @@ function TransferDialog({
         <div className="invite-content">
           <p className="small-label">{t("transfer.code")}</p>
           <div className="invite-code">
-            {code || "------"}
+            {code || "·".repeat(TRANSFER_CODE_LENGTH)}
             <button className="icon-button" disabled={!code} onClick={() => onCopy(code, t("toast.codeCopied"))} aria-label={t("common.copyCode")}><Copy size={18} /></button>
           </div>
           <p className="invite-status">
@@ -1820,13 +1838,21 @@ function TransferDialog({
             id="xfer-code"
             className="code-input"
             value={entry}
-            onChange={(event) => setEntry(event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6))}
+            onChange={(event) => setEntry(normalizeCode(event.target.value, "transfer"))}
             placeholder={t("field.codePlaceholder")}
+            inputMode="text"
+            autoComplete="off"
+            autoCapitalize="characters"
+            spellCheck={false}
+            maxLength={TRANSFER_CODE_LENGTH}
             autoFocus
             disabled={phase === "busy" || phase === "done"}
           />
           {phase !== "done" && (
-            <button className="primary-button wide" disabled={entry.length !== 6 || phase === "busy"}>
+            <button
+              className="primary-button wide"
+              disabled={!isValidCode(entry, "transfer") || phase === "busy"}
+            >
               {phase === "busy" ? "Receiving…" : t("transfer.receive")}
             </button>
           )}
@@ -1966,6 +1992,7 @@ function SettingsDialog({
             className="text-input"
             value={squareNick}
             maxLength={12}
+            aria-label={t("settings.sharedStorageNickname")}
             placeholder={square?.handle ? squareHandle(square.handle) : "user1"}
             onChange={(event) => setSquareNick(event.target.value)}
           />
@@ -2189,6 +2216,17 @@ function App() {
   const [selected, setSelected] = useState<string>("");
   const [mobileChat, setMobileChat] = useState(false);
   const [section, setSection] = useState<"friends" | "groups" | "open" | "square">("friends");
+  /**
+   * Switch section and, on a narrow screen, move to the pane in one step. The
+   * sidebar uses `hidden` only below 760px, where a section with no conversation
+   * selected would otherwise leave the pane blank.
+   */
+  const goToSection = (next: "friends" | "groups" | "open" | "square") => {
+    setSection(next);
+    // The Plaza has no conversation rows to tap, so on a narrow screen it has to
+    // open the pane immediately. The other sections stay list-first.
+    setMobileChat(next === "square");
+  };
   const [search, setSearch] = useState("");
   // Square hooks live here, above every early return, so the hook order is the
   // same on the onboarding screen (which returns before the shell renders).
@@ -2781,8 +2819,11 @@ function App() {
   }, []);
 
   /**
-   * Owner/first-hop delivery: reaches every member directly, because each
-   * member holds a connection to the room host.
+   * Delivers one packet to every room member we can reach directly.
+   *
+   * Each member dials the host on join, and the host keeps a connection to every
+   * member, so a direct `send` reaches them all. Anything a member cannot reach
+   * directly goes out through the addressed relay below instead.
    */
   const ocBroadcast = useCallback(
     (roomId: string, packet: OpenChatPacket, exceptPeerId?: string) => {
@@ -2829,9 +2870,41 @@ function App() {
       const hostSeat = room.members.find((member) => member.role === "owner");
       if (!hostSeat || hostSeat.peerId === targetPeerId) return;
       const hostConn = ocConnectionTo(hostSeat.peerId);
-      if (hostConn?.open) hostConn.send({ packet: { ...packet, relayTo: targetPeerId }, from: ownerId });
+      // The envelope key must match what the receiver reads (`target`). It used
+      // to be `relayTo`, so the host never recognised the packet as a relay and
+      // silently dropped it — two guests could not talk to each other.
+      if (hostConn?.open) {
+        const { relayTo: _legacy, ...clean } = packet as OpenChatPacket & { relayTo?: string };
+        hostConn.send({ packet: clean, target: targetPeerId, from: ownerId });
+      }
     },
     [ocConnectionTo, ocRoomSnapshot, ocRoute]
+  );
+
+  /**
+   * Pushes a packet to the whole room from this device's point of view: direct
+   * to every peer we can reach, and through the host for the rest.
+   *
+   * Members cannot see each other, so a member's post used to reach only the
+   * host (which echoed it back to nobody). Now the host fans it out, and every
+   * peer that *can* be reached directly is reached directly.
+   */
+  const ocDeliver = useCallback(
+    (roomId: string, packet: OpenChatPacket) => {
+      const ownerId = activeIdRef.current;
+      const room = ocRoomSnapshot(roomId);
+      if (!room) return;
+      const mine = ownerId ? dataRef.current.openChat?.[ownerId]?.membership[roomId] : undefined;
+      const mySeat = mine ? room.members.find((member) => member.id === mine.memberId) : undefined;
+      const myPeerId = mySeat?.peerId ?? "";
+      room.members.forEach((member) => {
+        if (!member.peerId || member.peerId === myPeerId) return;
+        const conn = ocConnectionTo(member.peerId);
+        if (conn) conn.send({ packet, from: ownerId });
+        else ocSendToSeat(roomId, member.peerId, packet);
+      });
+    },
+    [ocConnectionTo, ocRoomSnapshot, ocSendToSeat]
   );
 
   const ocSystemNotice = useCallback(
@@ -2970,7 +3043,13 @@ function App() {
       if (!author && !isMine) return;
       // A member must not be able to post as somebody else: the handle comes from
       // the roster, and the author seat must match the peer that sent it.
-      if (!isMine && (!author || !fromPeerId || author.peerId !== fromPeerId)) return;
+      // The host re-broadcasts other members' posts after checking them itself,
+      // so a message forwarded by the host is accepted even though it arrives on
+      // the host connection rather than the author's own. Only the real host peer
+      // id earns that trust, so nobody else can vouch for somebody else's seat.
+      const hostPeerId = room.members.find((member) => member.role === "owner")?.peerId ?? "";
+      const vouchedByHost = !!hostPeerId && fromPeerId === hostPeerId;
+      if (!isMine && !vouchedByHost && (!author || !fromPeerId || author.peerId !== fromPeerId)) return;
       if (author && (state?.bans[roomId] ?? []).includes(author.peerId)) return;
       const safe = normalizeOpenChatMessage(message, roomId);
       if (!safe) return;
@@ -3122,7 +3201,8 @@ function App() {
       const room = state?.rooms[roomId];
       if (!room) return;
 
-      // Host relay: forward a member's packet to its addressed recipient.
+      // Host relay: forward a member's packet to its addressed recipient. Only
+      // the host acts on it, and only towards a peer that is really in the room.
       const relayTarget = typeof envelope.target === "string" ? envelope.target : "";
       if (relayTarget) {
         const mine = state?.membership[roomId]?.memberId;
@@ -3217,6 +3297,7 @@ function App() {
 
   const ocHandlePacketRef = useRef(ocHandlePacket);
   ocHandlePacketRef.current = ocHandlePacket;
+
 
   /**
    * Per-room transport.
@@ -3337,8 +3418,13 @@ function App() {
       setOcHint(t("oc.tooManyRooms", { count: OPEN_CHAT_MAX_ROOMS_PER_USER }));
       return;
     }
-    const code = makeCode();
+    const code = makeCode("openchat");
     const seatId = uid();
+    // The host's own seat has to carry the *real* peer id, which is the
+    // lowercased rendezvous id. Storing the raw upper-case code here meant the
+    // host could never reach itself, and every other member failed the roster's
+    // "author seat must match the sending peer" check for host-authored packets.
+    const hostPeerId = rendezvousId(code);
     // Each new room hands the owner a default handle; they can rename in settings.
     const handle = { nickname: defaultNickname(1), tag: nextTag(defaultNickname(1), []) };
     const room: OpenChatRoom = {
@@ -3350,7 +3436,7 @@ function App() {
       members: [
         {
           id: seatId,
-          peerId: `chsyp-oc-${code}`,
+          peerId: hostPeerId,
           role: "owner",
           userNumber: 1,
           nickname: handle.nickname,
@@ -3460,7 +3546,7 @@ function App() {
     });
     setOcComposerText("");
     setOcReplyDraft(null);
-    ocBroadcast(ocRoom.id, { type: "oc-msg", roomCode: ocRoom.id, message });
+    ocDeliver(ocRoom.id, { type: "oc-msg", roomCode: ocRoom.id, message });
   };
 
   /**
@@ -4391,7 +4477,7 @@ function App() {
     const owner = dataRef.current.accounts.find((account) => account.id === activeIdRef.current);
     if (!owner) return;
     invitePeerRef.current?.destroy();
-    const code = makeCode();
+    const code = makeCode("friend");
     setInviteCode(code);
     setInviteStatus(t("add.openingShort"));
     const invitePeer = new Peer(`${INVITE_PREFIX}${code}`, { debug: 0 });
@@ -5290,7 +5376,13 @@ function App() {
   const typingNow = Object.entries(typing).filter(([, info]) => info.chatId === selectedChatId && Date.now() - info.at <= 4000);
   const typingLabel = typingNow.length
     ? selectedGroup
-      ? `${typingNow.map(([accountId]) => selectedGroup.members.find((member) => member.id === accountId)?.nickname ?? "Someone").join(", ")} typing…`
+      ? `${typingNow
+          .map(
+            ([accountId]) =>
+              selectedGroup.members.find((member) => member.id === accountId)?.nickname ??
+              t("messages.typingSomeone")
+          )
+          .join(", ")} typing…`
       : "typing…"
     : "";
 
@@ -5341,7 +5433,7 @@ function App() {
                 <div className="menu-divider" />
                 <button onClick={() => { setModal("edit-profile"); setAccountMenu(false); }}><Pencil size={16} /> {t("identity.edit")}</button>
                 <button disabled={data.accounts.length >= 5} onClick={() => { setModal("account"); setAccountMenu(false); }}><Plus size={16} /> {t("identity.new")} <small>{data.accounts.length}/5</small></button>
-                <button disabled={totalUnread === 0} onClick={() => { markAllRead(); setAccountMenu(false); }}><CheckCheck size={16} /> Mark all as read {totalUnread > 0 && <small>{totalUnread}</small>}</button>
+                <button disabled={totalUnread === 0} onClick={() => { markAllRead(); setAccountMenu(false); }}><CheckCheck size={16} /> {t("identity.markAllRead")} {totalUnread > 0 && <small>{totalUnread}</small>}</button>
                 <button onClick={() => { setModal("settings"); setAccountMenu(false); }}><Settings size={16} /> {t("common.settings")}</button>
                 <button onClick={() => { setModal("about"); setAccountMenu(false); }}><Info size={16} /> {t("identity.about")}</button>
                 <button className="danger-text" onClick={() => { setModal("delete-account"); setAccountMenu(false); }}><Trash2 size={16} /> {t("identity.delete")}</button>
@@ -5356,11 +5448,17 @@ function App() {
             <input ref={searchInputRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("friends.search")} />
             {search && <button className="icon-button tiny" onClick={() => setSearch("")} aria-label={t("messages.clearSearch")}><X size={14} /></button>}
           </div>
+          {/*
+            On a portrait/narrow screen the sidebar and the chat pane swap with
+            `mobile-visible`, so choosing a section has to open the pane too —
+            otherwise the Plaza (which has no conversation row to click) stayed
+            hidden behind a `display: none` pane.
+          */}
           <div className="list-tabs">
-            <button className={section === "friends" ? "active" : ""} onClick={() => setSection("friends")}><MessageCircle size={16} /> {t("friends.tab")} <span>{friends.length}</span></button>
-            <button className={section === "groups" ? "active" : ""} onClick={() => setSection("groups")}><Users size={16} /> {t("groups.tab")} <span>{groups.length}</span></button>
-            <button className={section === "open" ? "active" : ""} onClick={() => setSection("open")}><Radio size={16} /> {t("oc.tab")} <span>{ocJoinedRooms.length}</span></button>
-            <button className={section === "square" ? "active" : ""} onClick={() => setSection("square")}><MessageSquare size={16} /> {t("square.tab")}</button>
+            <button className={section === "friends" ? "active" : ""} onClick={() => goToSection("friends")}><MessageCircle size={16} /> {t("friends.tab")} <span>{friends.length}</span></button>
+            <button className={section === "groups" ? "active" : ""} onClick={() => goToSection("groups")}><Users size={16} /> {t("groups.tab")} <span>{groups.length}</span></button>
+            <button className={section === "open" ? "active" : ""} onClick={() => goToSection("open")}><Radio size={16} /> {t("oc.tab")} <span>{ocJoinedRooms.length}</span></button>
+            <button className={section === "square" ? "active" : ""} onClick={() => goToSection("square")}><MessageSquare size={16} /> {t("square.tab")}</button>
           </div>
         </div>
 
@@ -5500,7 +5598,7 @@ function App() {
           )}
           {((section === "friends" && filteredFriends.length === 0) || (section === "groups" && filteredGroups.length === 0)) && (
             <div className="empty-list">
-              {section === "friends" ? <UserPlus size={24} /> : <Users size={24} />}
+              {section === "friends" ? <InviteArt size={72} className="list-art" /> : <Users size={24} />}
               <strong>{query ? t("friends.nothingFound") : section === "friends" ? t("friends.empty.title") : t("groups.empty.title")}</strong>
               <p>{query ? t("friends.tryAnother") : section === "friends" ? t("friends.empty.body") : t("groups.empty.body")}</p>
               {!query && <button className="text-button" onClick={() => setModal(section === "friends" ? "add" : "group")}><Plus size={15} /> {section === "friends" ? t("identity.addFriend") : t("groups.create")}</button>}
@@ -5544,6 +5642,7 @@ function App() {
             onPost={(body) => squareSend(body, "post", null)}
             onReply={(parent, body) => squareSend(body, "reply", parent)}
             locale={locale}
+            onBack={() => setMobileChat(false)}
           />
         ) : section === "open" ? (
           ocRoom ? (
@@ -5560,8 +5659,9 @@ function App() {
                 <div className="chat-heading">
                   <h1>{ocRoom.name}</h1>
                   <p className={ocRoom.members.length > 0 ? "online-copy" : ""}>
-                    <Wifi size={12} /> {ocRoom.members.length}/{OPEN_CHAT_MAX_MEMBERS} members ·{" "}
-                    {adminCount(ocRoom)}/{OPEN_CHAT_MAX_ADMINS} admins · code {ocRoom.code}
+                    <Wifi size={12} />{" "}
+                    {t("oc.roomMeta", { count: ocRoom.members.length, max: OPEN_CHAT_MAX_MEMBERS, code: ocRoom.code })} ·{" "}
+                    {adminCount(ocRoom)}/{OPEN_CHAT_MAX_ADMINS}
                   </p>
                 </div>
                 <button className="icon-button" onClick={() => setOcRulesOpen(true)} aria-label={t("oc.rules")}><ScrollText size={18} /></button>
@@ -5572,7 +5672,7 @@ function App() {
               {ocRoom.topic && <p className="oc-topic-strip">{ocRoom.topic}</p>}
               {ocRoom.rules && (
                 <button className="oc-rules-strip" onClick={() => setOcRulesOpen(true)}>
-                  <ScrollText size={12} /> Room rules apply — tap to read
+                  <ScrollText size={12} /> {t("oc.rulesStrip")}
                 </button>
               )}
               {ocHint && <p className="oc-hint-strip">{ocHint}</p>}
@@ -5702,8 +5802,8 @@ function App() {
             </>
           ) : (
             <div className="empty-conversation">
-              <motion.div className="empty-signal" animate={{ scale: [1, 1.04, 1] }} transition={{ duration: 3.8, repeat: Infinity }}>
-                <Radio size={37} />
+              <motion.div className="empty-signal art" animate={{ scale: [1, 1.04, 1] }} transition={{ duration: 3.8, repeat: Infinity }}>
+                <BroadcastArt size={92} />
               </motion.div>
               <p className="overline">{t("oc.title")}</p>
               <h2>{t("oc.emptyTitle")}</h2>
@@ -5715,7 +5815,7 @@ function App() {
           )
         ) : !selectedFriend && !selectedGroup ? (
           <div className="empty-conversation">
-            <motion.div className="empty-signal" animate={{ scale: [1, 1.04, 1] }} transition={{ duration: 3.8, repeat: Infinity }}><MessageCircle size={37} /></motion.div>
+            <motion.div className="empty-signal art" animate={{ scale: [1, 1.04, 1] }} transition={{ duration: 3.8, repeat: Infinity }}><ConversationArt size={92} /></motion.div>
             <p className="overline">{t("messages.yourSpace")}</p>
             <h2>{t("messages.choose")}</h2>
             <p>{t("about.retention.line", { direct: DIRECT_LIMIT, perMember: GROUP_PER_MEMBER })}</p>
@@ -5762,7 +5862,7 @@ function App() {
                       }
                     >
                       {selectedFriend.relation === "blocked" ? (
-                        "Blocked by you"
+                        t("friends.blockedByYou")
                       ) : selectedFriend.relation === "blockedByThem" ? (
                         "Connection paused"
                       ) : peerOnline ? (
@@ -5772,7 +5872,7 @@ function App() {
                           <><Wifi size={12} /> {t("friends.onlineActive")}</>
                         )
                       ) : (
-                        <><WifiOff size={12} /> Last seen {formatLastSeen(lastSeenOf(selectedFriend.id, selectedFriend.addedAt))} · messages will queue</>
+                        <><WifiOff size={12} /> {t("friends.lastSeen", { time: formatLastSeen(lastSeenOf(selectedFriend.id, selectedFriend.addedAt)) })}</>
                       )}
                     </p>
                   ) : (
@@ -5804,7 +5904,7 @@ function App() {
               )}
 
               {messages.length >= chatLimit - 5 && messages.length > 0 && (
-                <div className="retention-note"><Info size={12} /> Keeping the newest {chatLimit} entries — older ones are removed automatically.</div>
+                <div className="retention-note"><Info size={12} /> {t("messages.retention", { count: chatLimit })}</div>
               )}
 
               {messages.map((message, index) => {

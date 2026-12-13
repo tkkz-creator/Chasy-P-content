@@ -664,3 +664,71 @@ describe("Host page notification", () => {
     }
   });
 });
+
+describe("Portrait screens", () => {
+  /**
+   * On a narrow (portrait) viewport the sidebar and the chat pane are swapped
+   * with the `mobile-visible` class. Opening the square from the tab bar used to
+   * set only the section, so the pane stayed `display: none` and the Plaza never
+   * appeared on a phone.
+   */
+  it("reveals the Plaza pane after opening it from the tab bar", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("portrait");
+    await click(findButton("Square"));
+
+    const pane = document.querySelector(".chat-pane") as HTMLElement;
+    expect(pane).toBeTruthy();
+    expect(pane.className).toContain("mobile-visible");
+    expect(pane.querySelector(".square-panel")).toBeTruthy();
+    expect(pane.querySelector(".square-footer textarea")).toBeTruthy();
+  });
+
+  it("returns to the list when leaving the Plaza", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("portrait");
+    await click(findButton("Square"));
+    // The Plaza header carries its own back button on a narrow screen.
+    const back = document.querySelector(".square-panel .mobile-back") as HTMLButtonElement;
+    expect(back).toBeTruthy();
+    await click(back);
+
+    const pane = document.querySelector(".chat-pane") as HTMLElement;
+    expect(pane.className).not.toContain("mobile-visible");
+  });
+});
+
+describe("Terms of Service on first use", () => {
+  it("can be opened and read from the onboarding consent step", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await click(findButton("Set up Chasy P"));
+    const nickname = document.getElementById("nickname") as HTMLInputElement;
+    expect(nickname).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(nickname, "termsuser");
+      nickname.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    await click(findButton("Continue"));
+    await flush();
+
+    const readLink = findButton("Read the full Terms of Service");
+    expect(readLink, "the terms link should be on the consent step").toBeTruthy();
+    await click(readLink);
+
+    const dialog = document.querySelector(".terms-modal");
+    expect(dialog, "the terms dialog should open").toBeTruthy();
+    // The actual text has to be present, not just a heading.
+    expect(dialog!.textContent).toContain("Terms of Service");
+    expect(dialog!.textContent!.length).toBeGreaterThan(600);
+  });
+});
