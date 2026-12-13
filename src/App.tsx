@@ -64,14 +64,15 @@ import { defaultNickname, isValidNickname, nextTag, sanitizeNickname } from "./l
 import {
   SQUARE_MESSAGE_LIMIT,
   SQUARE_POST_MAX,
-  SQUARE_SEEN_LIMIT,
   SQUARE_REPLY_LIMIT,
   canCarry,
+  clearSquareMemory,
   drainInbox,
-  emptySquareRelay,
   gateFor,
   mergeSquarePosts,
   normalizeSquarePost,
+  squareMemoryFor,
+  type SquareMemory,
   noteRelay,
   queueSquarePosts,
   relayCopy,
@@ -80,7 +81,6 @@ import {
   squareHandle,
   type SquareHandle,
   type SquarePost,
-  type SquareRelay,
 } from "./lib/square";
 import {
   previewText,
@@ -224,13 +224,17 @@ type Tombstone = {
   targets: { id: string; peerId: string }[];
 };
 
+/**
+ * The persisted part of the square.
+ *
+ * Only the handle is stored. Posts, the relay inbox and everything else live in
+ * `squareMemory` — ordinary runtime memory that dies with the tab — because the
+ * square is meant to exist only while somebody has it open. Nothing is written
+ * to localStorage, so closing the app clears the conversation for good.
+ */
 type SquareState = {
-  /** Posts this device has seen, oldest first; capped at 500. */
-  posts: SquarePost[];
-  /** This account's square handle. */
+  /** This account's square handle; the only part that survives a reload. */
   handle?: SquareHandle;
-  /** Bucket-relay bookkeeping: buffered posts, seen ids, hand-off counts. */
-  relay: SquareRelay;
   lastReadAt?: number;
 };
 
@@ -304,6 +308,27 @@ type Packet =
 /* -------------------------------- constants ------------------------------- */
 
 const STORAGE_KEY = "chsyp-local-v1";
+/**
+ * Per-account key naming the one tab that currently owns the square relay.
+ * Written as `tabId|timestamp`; a lease older than the timeout is up for grabs.
+ */
+/** Message the host page listens for to update its own tab title. */
+const SQUARE_TITLE_MESSAGE = "chasyp:title";
+
+const SQUARE_OWNER_KEY = "chsyp-square-owner-";
+const SQUARE_OWNER_TIMEOUT_MS = 6_000;
+const SQUARE_OWNER_POLL_MS = 2_000;
+/** Per-tab identity: survives a reload, unlike a random id in memory. */
+const SQUARE_TAB_KEY = "chsyp-square-tab";
+
+/** True when the tab named in a lease value is still alive and current. */
+function squareOwnerAlive(value: string): boolean {
+  const [tabId, stamp] = value.split("|");
+  if (!tabId) return false;
+  const at = Number(stamp);
+  if (!Number.isFinite(at) || Date.now() - at > SQUARE_OWNER_TIMEOUT_MS) return false;
+  return true;
+}
 const DRAFTS_KEY = "chsyp-drafts-v1";
 const READ_KEY = "chsyp-read-v1";
 const THEME_KEY = "chsyp-theme-v1";
@@ -687,20 +712,17 @@ function normalizeData(input: unknown): LocalData {
   return next;
 }
 
-/** Coerces a cached square slice; anything unreadable simply comes back empty. */
+/**
+ * Coerces the stored square record.
+ *
+ * Posts from an older build are explicitly dropped: the square is memory-only,
+ * so whatever a previous version left in localStorage must not reappear.
+ */
 function normalizeSquareState(input: unknown): SquareState {
   const record =
     input && typeof input === "object" && !Array.isArray(input)
       ? (input as Record<string, unknown>)
       : {};
-  const posts = Array.isArray(record.posts)
-    ? mergeSquarePosts(
-        [],
-        record.posts
-          .map((item) => normalizeSquarePost(item))
-          .filter((item): item is SquarePost => !!item)
-      )
-    : [];
   const rawHandle =
     record.handle && typeof record.handle === "object"
       ? (record.handle as Record<string, unknown>)
@@ -712,22 +734,7 @@ function normalizeSquareState(input: unknown): SquareState {
           tag: String(rawHandle.tag ?? "").replace(/\D/g, "").slice(0, 4) || "0000",
         }
       : undefined;
-  const rawRelay =
-    record.relay && typeof record.relay === "object" ? (record.relay as Record<string, unknown>) : {};
-  const relay: SquareRelay = {
-    ...emptySquareRelay(),
-    seen: Array.isArray(rawRelay.seen)
-      ? rawRelay.seen.filter((id): id is string => typeof id === "string").slice(-SQUARE_SEEN_LIMIT)
-      : [],
-  };
-  if (rawRelay.relayCopies && typeof rawRelay.relayCopies === "object") {
-    for (const [key, value] of Object.entries(rawRelay.relayCopies as Record<string, unknown>)) {
-      if (typeof value === "number" && Number.isFinite(value)) relay.relayCopies[key] = value;
-    }
-  }
   return {
-    posts,
-    relay,
     handle,
     lastReadAt: typeof record.lastReadAt === "number" ? safeTimestamp(record.lastReadAt) : 0,
   };
@@ -2232,6 +2239,15 @@ function App() {
   const [ocHint, setOcHint] = useState("");
   const [ocBusy, setOcBusy] = useState("");
   const ocPeersRef = useRef<Map<string, Peer>>(new Map());
+  /**
+   * Every Open Chat connection this seat holds, keyed by the *remote* peer id.
+   *
+   * PeerJS keeps its own map, but the key it uses differs between inbound and
+   * outbound connections and is not part of its public typings. Routing by our
+   * own registry is what lets a host answer a join it received rather than only
+   * connections it dialled itself.
+   */
+  const ocLinksRef = useRef<Map<string, DataConnection>>(new Map());
   const ocFeedRef = useRef<HTMLDivElement | null>(null);
 
   const dataRef = useRef(data);
@@ -2481,13 +2497,41 @@ function App() {
 
   /* ------------------- title with notification dot ------------------------ */
 
+  /**
+   * Keeps this document's title in step and tells the hosting page about it.
+   *
+   * The app usually runs inside an iframe on chasyp.pages.dev, which is a
+   * different origin, so writing `parent.document.title` throws. The parent is
+   * notified with `postMessage` instead — that is the only channel that works
+   * across origins, and it is what lets the outer page show "1 online" or a
+   * notification dot in the browser tab.
+   */
   useEffect(() => {
+    // The title screen gets a leading dot as soon as anything is unread, which
+    // also fires when a friend's message arrives. The parent page is told about
+    // it below.
     const title = totalUnread > 0 ? t("static.brandCompact") : t("app.name");
     document.title = title;
+
+    // Cross-origin safe: never touch parent.document, post a message instead.
     try {
-      if (window.parent && window.parent !== window) window.parent.document.title = title;
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(
+          {
+            type: SQUARE_TITLE_MESSAGE,
+            source: "chasyp",
+            title,
+            unread: totalUnread,
+            /** True while a notification marker should show in the host tab. */
+            pending: totalUnread > 0,
+            // `"*"` is required: the host page's origin is not known ahead of
+            // time, and the payload carries no private data.
+          },
+          "*"
+        );
+      }
     } catch {
-      /* cross-origin iframe */
+      /* no parent, or postMessage is unavailable */
     }
   }, [totalUnread]);
 
@@ -2712,6 +2756,9 @@ function App() {
    * only declare the getter-less form. Support both layouts and never throw.
    */
   const ocConnectionTo = useCallback((targetPeerId: string): DataConnection | undefined => {
+    const known = ocLinksRef.current.get(targetPeerId);
+    if (known?.open) return known;
+    if (known) ocLinksRef.current.delete(targetPeerId);
     const peer = ocPeersRef.current.get(targetPeerId);
     if (!peer) return undefined;
     const loose = peer as unknown as {
@@ -3195,11 +3242,22 @@ function App() {
     const hostPeerId = rendezvousId(roomCode);
 
     const attach = (conn: DataConnection) => {
+      // Every connection this room uses must be reachable from both sides.
+      // `ocConnectionTo` finds connections in PeerJS's own map, and that map is
+      // keyed by the peer *we* dialled — so an inbound connection has to be
+      // registered under the remote peer's id, not under the room's host id.
+      // Without this the host could never answer a join: it received the intro
+      // and then had no way to send the welcome back, so joiners never entered.
+      ocPeersRef.current.set(conn.peer, peer);
+      ocLinksRef.current.set(conn.peer, conn);
       conn.on("data", (payload) => {
         if (disposed) return;
         ocHandlePacketRef.current?.(payload, roomId, conn.peer);
       });
       conn.on("error", () => undefined);
+      conn.on("close", () => {
+        if (ocLinksRef.current.get(conn.peer) === conn) ocLinksRef.current.delete(conn.peer);
+      });
       return conn;
     };
 
@@ -3260,6 +3318,7 @@ function App() {
       disposed = true;
       window.clearInterval(retry);
       if (ocPeersRef.current.get(hostPeerId)?.id === peer.id) ocPeersRef.current.delete(hostPeerId);
+      ocLinksRef.current.clear();
       try { peer.destroy(); } catch { /* ignore */ }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4286,6 +4345,8 @@ function App() {
   const eraseDevice = () => {
     connectionsRef.current.forEach((conn) => conn.close());
     connectionsRef.current.clear();
+    // The square is memory-only, so erasing the device has to drop it too.
+    clearSquareMemory();
     [STORAGE_KEY, DRAFTS_KEY, READ_KEY, THEME_KEY, LINKS_KEY, LONG_MSG_KEY, SHOW_ICONS_KEY].forEach((key) => safeStorageRemove(key));
     safeSessionRemove(SESSION_KEY);
     removeTerms();
@@ -4918,23 +4979,37 @@ function App() {
   /* ------------------------------ public square ----------------------------- */
 
   const squareState = active ? data.square?.[active.id] : undefined;
-  const squarePosts = squareState?.posts ?? [];
+  const squarePosts = active ? squareMemoryFor(active.id).posts : [];
   const squareSenderHash = active ? senderHash(active.id) : "";
   const squareHandleLabel = squareState?.handle ? squareHandle(squareState.handle) : "user1#0000";
-  /** Writes only this account's square slice. */
+  /** Writes only this account's persisted square slice (just the handle). */
   const squareMutate = useCallback(
     (recipe: (state: SquareState) => void) => {
       const ownerId = activeIdRef.current;
       if (!ownerId) return;
       mutate((draft) => {
         if (!draft.square) draft.square = {};
-        if (!draft.square[ownerId]) {
-          draft.square[ownerId] = { posts: [], relay: emptySquareRelay() };
-        }
+        if (!draft.square[ownerId]) draft.square[ownerId] = {};
         recipe(draft.square[ownerId]);
       });
     },
     [mutate]
+  );
+
+  /**
+   * Writes this account's *runtime* square state.
+   *
+   * The square lives only in the memory of whichever instance has it open, so
+   * this never goes through `data` and is therefore never persisted. The bump
+   * exists purely to re-render the feed.
+   */
+  const [, bumpSquare] = useState(0);
+  const squareMemoryWrite = useCallback(
+    (ownerId: string, recipe: (state: SquareMemory) => void) => {
+      recipe(squareMemoryFor(ownerId));
+      bumpSquare((value) => value + 1);
+    },
+    []
   );
 
   /** The square hands out a handle on first use, exactly like Open Chat seats. */
@@ -4953,14 +5028,15 @@ function App() {
    */
   const squareIngest = useCallback(
     (posts: SquarePost[]) => {
-      if (!posts.length) return;
-      squareMutate((state) => {
+      const ownerId = activeIdRef.current;
+      if (!ownerId || !posts.length) return;
+      squareMemoryWrite(ownerId, (state) => {
         state.posts = mergeSquarePosts(state.posts, posts, SQUARE_MESSAGE_LIMIT);
         // Seen + relay slot in one step: a post we hold must still be carriable.
         state.relay = gateFor(state.relay, posts.map((post) => post.id));
       });
     },
-    [squareMutate]
+    [squareMemoryWrite]
   );
 
   /**
@@ -4985,8 +5061,9 @@ function App() {
           /* a dead link is retried the next time the square relays */
         }
       }
-      if (sent > 0) {
-        squareMutate((state) => {
+      const ownerId = activeIdRef.current;
+      if (sent > 0 && ownerId) {
+        squareMemoryWrite(ownerId, (state) => {
           // The slot was opened on ingest; counting here keeps it honest.
           state.relay = canCarry(state.relay, post.id)
             ? noteRelay(state.relay, post.id)
@@ -4995,7 +5072,7 @@ function App() {
       }
       return sent;
     },
-    [squareMutate]
+    [squareMemoryWrite]
   );
 
   const squareSend = useCallback(
@@ -5039,22 +5116,24 @@ function App() {
   const squareReceive = useCallback(
     (raw: unknown) => {
       const post = normalizeSquarePost(raw);
-      if (!post) return;
-      const state = dataRef.current.square?.[activeIdRef.current ?? ""];
-      if (state?.relay.seen.includes(post.id)) return;
-      if (state?.posts.some((item) => item.id === post.id)) return;
+      const ownerId = activeIdRef.current;
+      if (!post || !ownerId) return;
+      const state = squareMemoryFor(ownerId);
+      if (state.relay.seen.includes(post.id)) return;
+      if (state.posts.some((item) => item.id === post.id)) return;
 
       if (!squareRelayActiveRef.current) {
-        squareMutate((current) => {
+        // Relay is paused (another conversation is in front): hold it in memory.
+        squareMemoryWrite(ownerId, (current) => {
           current.relay = queueSquarePosts(current.relay, [post]);
         });
         return;
       }
 
       squareIngest([post]);
-      if (shouldRelay(post, state?.relay ?? emptySquareRelay())) squareFanOut(post);
+      if (shouldRelay(post, state.relay)) squareFanOut(post);
     },
-    [squareFanOut, squareIngest, squareMutate]
+    [squareFanOut, squareIngest, squareMemoryWrite]
   );
 
   /**
@@ -5062,10 +5141,12 @@ function App() {
    * arrived while it was closed, stores it, and relays it onward.
    */
   const squareResumeRelay = useCallback(() => {
-    const state = dataRef.current.square?.[activeIdRef.current ?? ""];
-    if (!state?.relay.inbox.length) return;
+    const ownerId = activeIdRef.current;
+    if (!ownerId) return;
+    const state = squareMemoryFor(ownerId);
+    if (!state.relay.inbox.length) return;
     const { relay, posts } = drainInbox(state.relay);
-    squareMutate((current) => {
+    squareMemoryWrite(ownerId, (current) => {
       current.relay = relay;
     });
     if (!posts.length) return;
@@ -5073,7 +5154,7 @@ function App() {
     for (const post of posts) {
       if (shouldRelay(post, relay)) squareFanOut(post);
     }
-  }, [squareFanOut, squareIngest, squareMutate]);
+  }, [squareFanOut, squareIngest, squareMemoryWrite]);
 
   squareReceiveRef.current = squareReceive;
 
@@ -5082,9 +5163,67 @@ function App() {
    * visible. Opening a friend chat, a group or Open Chat flips this off, and the
    * posts that arrive meanwhile wait in the inbox until the square returns.
    */
+  /**
+   * The square belongs to exactly one open instance.
+   *
+   * Every tab races for a per-tab key; the one that claims it is the relay
+   * owner, and the others keep their own memory but stay passive until the
+   * owner goes away. This is what makes "only the instance that has it open"
+   * literal: with no tab open, nothing is relayed and nothing is kept.
+   */
+  // A reload must not lose the lease, so the tab id lives in sessionStorage,
+  // which is scoped to this tab and survives reloads but not a closed tab.
+  const squareTabId = (() => {
+    const stored = safeSessionGet(SQUARE_TAB_KEY);
+    if (stored) return stored;
+    const fresh = uid();
+    safeSessionSet(SQUARE_TAB_KEY, fresh);
+    return fresh;
+  })();
+  const [squareTabHidden, setSquareTabHidden] = useState<boolean>(() => !!document.hidden);
+  const [squareRelayOwner, setSquareRelayOwner] = useState(false);
+  const squareRelayOwnerRef = useRef(false);
+
+  useEffect(() => {
+    const claim = () => {
+      const key = `${SQUARE_OWNER_KEY}${active?.id ?? ""}`;
+      const mine = squareTabId;
+      let owner = "";
+      try { owner = safeStorageGet(key) ?? ""; } catch { /* ignore */ }
+      const live = owner === mine || !owner || !squareOwnerAlive(owner);
+      if (live) {
+        try { safeStorageSet(key, `${mine}|${Date.now()}`); } catch { /* ignore */ }
+      }
+      squareRelayOwnerRef.current = live;
+      setSquareRelayOwner(live);
+    };
+    claim();
+    const timer = window.setInterval(claim, SQUARE_OWNER_POLL_MS);
+    const onVisible = () => setSquareTabHidden(!!document.hidden);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", claim);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === `${SQUARE_OWNER_KEY}${active?.id ?? ""}`) claim();
+    };
+    window.addEventListener("storage", onStorage);
+    // Hand the lease back when this tab goes away, so the next one is instant.
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", claim);
+      window.removeEventListener("storage", onStorage);
+      if (squareRelayOwnerRef.current) {
+        const key = `${SQUARE_OWNER_KEY}${activeIdRef.current ?? ""}`;
+        if ((safeStorageGet(key) ?? "").startsWith(squareTabId)) safeStorageRemove(key);
+      }
+    };
+  }, [active?.id, squareTabId]);
+
   const squareRelayOpen =
     section === "square" &&
     termsSatisfied &&
+    squareRelayOwner &&
+    !squareTabHidden &&
     (typeof document === "undefined" || document.visibilityState !== "hidden");
 
   useEffect(() => {

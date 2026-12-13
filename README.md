@@ -10,27 +10,29 @@ Live Demo: https://chasyp.pages.dev
 * **Privacy First:** Messages are exchanged directly between peers, ensuring high security and privacy.
 * **Real-time Chat:** Instant and seamless message delivery.
 * **Open Chat:** Anonymous public rooms — anyone with a 6-character code can join, and everyone appears under a self-chosen handle such as `user1#4821`.
-* **Public Square:** One shared room, relayed browser to browser. No account, no server, no sign-up.
+* **Public Square:** One shared room, relayed browser to browser and held in memory only. No account, no server, no storage.
 * **12 languages:** English, Simplified and Traditional Chinese, Japanese, Korean, Arabic (RTL), Spanish, French, German, Portuguese, Italian and Russian.
 * **Terms of Service:** Every identity must accept the Terms before it can send anything.
 
 ## 🏛 Public Square
 
-The square is a single shared room with **no server at all**. It is a bucket
-relay: your post is handed to every friend you are connected to, they pass it on
-in turn, and each device keeps what it has seen.
+The square is a single shared room with **no server and no storage**. It is a
+bucket relay: your post is handed to every friend you are connected to, they pass
+it on in turn, and each device keeps what it has seen.
 
 | Rule | Value |
 | --- | --- |
-| History kept per device | **500 entries**, oldest dropped first |
+| Where posts live | **memory only**, for the instance that has the square open |
+| When they disappear | as soon as the last tab with the square open closes |
+| Feed order | oldest at the top, new posts appended at the bottom |
 | Relay hops | **2** (friends of friends) |
 | Hand-offs per post | **4** |
-| Relay runs | only while the square is on screen |
+| Relay runs | only while the square is on screen, in one tab |
 
-Because there is nothing behind it, the square only moves while people have
-Chasy P open. **Relay pauses** the moment you open a friend chat, a group or an
-Open Chat room: incoming posts wait in a local inbox, and reopening the square
-drains that inbox and passes them on. Nothing is ever posted on your behalf.
+Because the square exists only in memory, it moves only while people have Chasy P
+open. **Relay pauses** the moment you open a friend chat, a group or an Open Chat
+room, and only one tab ever owns the relay: the others stay passive. The lease is
+released when that tab closes or after six seconds of silence.
 
 Posts are attributed only to the handle you pick in *Settings → Square nickname*
 (`user1#4821`); your account nickname, bio and friend list are never attached.

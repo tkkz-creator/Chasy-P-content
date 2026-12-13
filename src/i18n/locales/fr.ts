@@ -420,7 +420,7 @@ export const fr: Catalogue = {
   "square.relayOn": "Relais actif · publication en tant que {name}",
   "square.relayPaused": "Relais en pause · publication en tant que {name}",
   "square.hops": "relayé ×{count}",
-  "square.relayFootnote": "Sans serveur : la place garde les {max} entrées les plus récentes, les plus anciennes disparaissent. Les publications atteignent les amis d’amis (jusqu’à {hops} sauts) uniquement place ouverte.",
+  "square.relayFootnote": "Rien n’est enregistré : la place n’existe que dans la mémoire de qui l’a ouverte et disparaît à la fermeture du dernier onglet. Les nouvelles publications s’ajoutent en bas et n’atteignent les amis d’amis (jusqu’à {hops} sauts) que place ouverte.",
   "square.replyAction": "Répondre",
 
   "messages.choose": "Choisissez une conversation.",

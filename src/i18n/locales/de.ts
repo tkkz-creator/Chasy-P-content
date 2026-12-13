@@ -420,7 +420,7 @@ export const de: Catalogue = {
   "square.relayOn": "Weiterleiten aktiv · Posten als {name}",
   "square.relayPaused": "Weiterleiten pausiert · Posten als {name}",
   "square.hops": "weitergeleitet ×{count}",
-  "square.relayFootnote": "Kein Server: Der Platz behält die neuesten {max} Einträge, ältere fallen weg. Beiträge erreichen Freunde von Freunden (bis {hops} Sprünge) nur bei geöffnetem Platz.",
+  "square.relayFootnote": "Nichts wird gespeichert: Der Platz existiert nur im Arbeitsspeicher der Person, die ihn geöffnet hat, und verschwindet mit dem letzten Tab. Neue Beiträge erscheinen unten und erreichen Freunde von Freunden (bis {hops} Sprünge) nur bei geöffnetem Platz.",
   "square.replyAction": "Antworten",
 
   "messages.choose": "Wähle eine Unterhaltung.",

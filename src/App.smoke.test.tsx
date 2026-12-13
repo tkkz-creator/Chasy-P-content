@@ -1,4 +1,5 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
+import { clearSquareMemory } from "./lib/square";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
@@ -390,10 +391,21 @@ describe("Public Square", () => {
     return me;
   };
 
+  /**
+   * A real reload: tear the old tree down and start from a *fresh* document, so
+   * no module-level memory survives. Remounting in place would keep the square's
+   * in-memory posts alive and hide the fact that they are never persisted.
+   */
   const reopen = async () => {
+    // `squareMemoryFor` lives in a module, so unmounting React is not a reload:
+    // drop the runtime square to simulate the page being closed for real.
+    clearSquareMemory();
     await act(async () => {
       root.unmount();
     });
+    document.body.innerHTML = "";
+    container = document.createElement("div");
+    document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
       root.render(<App />);
@@ -416,7 +428,7 @@ describe("Public Square", () => {
     expect(document.querySelector(".square-relay-config")).toBeFalsy();
   });
 
-  it("posts, keeps 500 entries and drops the oldest", async () => {
+  it("posts to the feed without ever writing it to storage", async () => {
     await act(async () => {
       root.render(<App />);
     });
@@ -431,32 +443,37 @@ describe("Public Square", () => {
     await click(document.querySelector(".square-footer .send-button") as HTMLElement);
     expect(document.body.textContent).toContain("hello square");
 
-    // History is capped at 500 entries, oldest first out.
+    // The square is memory-only: the post must not be in localStorage...
     const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
-    const posts = stored.square[me.id].posts as { id: string; sentAt: number; body: string }[];
-    expect(posts).toHaveLength(1);
-    posts.unshift(
-      ...Array.from({ length: 520 }, (_, index) => ({
-        id: `old-${index}`,
-        kind: "post",
-        nickname: "user9",
-        tag: "1111",
-        body: `old ${index}`,
-        replyTo: null,
-        senderHash: "other",
-        sentAt: index,
-        hops: 0,
-      }))
-    );
-    localStorage.setItem("chsyp-local-v1", JSON.stringify(stored));
+    expect(stored.square[me.id].posts).toBeUndefined();
+    // ...but the handle it posted under is kept, so it survives a reload.
+    expect(stored.square[me.id].handle?.nickname).toBeTruthy();
+
+    // A reload therefore loses the conversation, which is the point.
+    await reopen();
+    await click(findButton("Square"));
+    expect(document.body.textContent).not.toContain("hello square");
+  });
+
+  it("shows a stable oldest-to-newest order in the feed", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flush();
+    await createIdentity("tester");
+    seedFriend();
     await reopen();
     await click(findButton("Square"));
 
-    const after = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
-    const trimmed = after.square[me.id].posts as { id: string }[];
-    expect(trimmed).toHaveLength(500);
-    expect(trimmed.some((post) => post.id === "old-0")).toBe(false);
-    expect(trimmed.at(-1)).toMatchObject({ body: "hello square" });
+    const composer = document.querySelector(".square-footer textarea") as HTMLTextAreaElement;
+    for (const body of ["first", "second", "third"]) {
+      await setTextarea(composer, body);
+      await click(document.querySelector(".square-footer .send-button") as HTMLElement);
+    }
+    const bodies = Array.from(document.querySelectorAll(".square-feed .message-body")).map(
+      (node) => node.textContent
+    );
+    expect(bodies).toEqual(["first", "second", "third"]);
   });
 
   it("replies to a post in the square", async () => {
@@ -474,16 +491,21 @@ describe("Public Square", () => {
 
     await click(document.querySelector('[aria-label="Reply"]') as HTMLElement);
     expect(document.querySelector(".composer-reply")).toBeTruthy();
-    const replyInput = document.querySelector(".square-reply-composer input") as HTMLInputElement;
+    // One composer only: entering reply mode swaps the post field for the reply
+    // field instead of adding a second one.
+    expect(document.querySelectorAll(".square-footer textarea, .square-footer input")).toHaveLength(1);
+    const replyInput = document.querySelector(".square-footer .composer input") as HTMLInputElement;
     await setInput(replyInput, "a reply");
-    await click(document.querySelector(".square-reply-composer .send-button") as HTMLElement);
+    await click(document.querySelectorAll(".square-footer .send-button")[0] as HTMLElement);
 
-    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
-    const posts = stored.square[me.id].posts as { id: string; kind: string; body: string; replyTo: string | null }[];
-    const reply = posts.find((post) => post.body === "a reply")!;
-    expect(reply.kind).toBe("reply");
-    expect(reply.replyTo).toBe(posts.find((post) => post.body === "parent post")!.id);
+    // The reply is threaded under its parent, quoting it, and stays in memory.
     expect(document.querySelector(".square-replies")?.textContent).toContain("a reply");
+    expect(document.querySelector(".square-replies .reply-quote")).toBeFalsy();
+    // The root stays in the feed and the reply is nested under it.
+    expect(document.querySelector(".square-feed .square-thread-block .message-body")?.textContent)
+      .toBe("parent post");
+    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    expect(stored.square[me.id].posts).toBeUndefined();
   });
 });
 
@@ -612,5 +634,33 @@ describe("Replies", () => {
     expect(labels).toContain("Reply");
     expect(labels).toContain("Copy");
     expect(labels).not.toContain("Delete");
+  });
+});
+
+describe("Host page notification", () => {
+  it("posts the tab title to the parent frame", async () => {
+    const posted: any[] = [];
+    const original = window.parent;
+    // The test runner is not framed; stand in a same-window parent so the
+    // cross-origin-safe postMessage path is exercised.
+    Object.defineProperty(window, "parent", {
+      configurable: true,
+      get: () => ({ postMessage: (payload: unknown) => posted.push(payload) }),
+    });
+    try {
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flush();
+      const titles = posted.filter((item) => item?.type === "chasyp:title");
+      expect(titles.length).toBeGreaterThan(0);
+      expect(titles[0]).toMatchObject({ source: "chasyp" });
+      expect(typeof titles[0].title).toBe("string");
+      expect(titles[0].title.length).toBeGreaterThan(0);
+      expect(typeof titles[0].unread).toBe("number");
+      expect(titles[0].pending).toBe(false);
+    } finally {
+      Object.defineProperty(window, "parent", { configurable: true, get: () => original });
+    }
   });
 });

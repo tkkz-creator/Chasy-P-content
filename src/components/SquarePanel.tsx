@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { AlertTriangle, CornerDownRight, MessageSquare, Radio, Send, X } from "lucide-react";
 import { useT } from "../i18n/I18nProvider";
 import {
   SQUARE_MAX_HOPS,
-  SQUARE_MESSAGE_LIMIT,
   SQUARE_POST_MAX,
   SQUARE_REPLY_LIMIT,
   squareHandle,
@@ -58,7 +57,8 @@ export function SquarePanel({
   const [replyDraft, setReplyDraft] = useState<ReplyDraft | null>(null);
   const [replyBody, setReplyBody] = useState("");
   const feedRef = useRef<HTMLDivElement | null>(null);
-  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  // One composer serves both modes, so the ref has to accept either element.
+  const composerRef = useRef<HTMLTextAreaElement | HTMLInputElement | null>(null);
 
   const { roots, replies } = useMemo(() => threadsFrom(posts), [posts]);
   const byId = useMemo(() => new Map(posts.map((post) => [post.id, post])), [posts]);
@@ -99,6 +99,18 @@ export function SquarePanel({
    * a reply to a reply climbs to the thread root so every thread stays one level
    * deep and nothing ends up orphaned.
    */
+  // Entering reply mode swaps the field, so focus has to follow it.
+  useEffect(() => {
+    if (replyDraft) composerRef.current?.focus();
+  }, [replyDraft]);
+
+  const cancelReply = () => {
+    setReplyDraft(null);
+    setReplyBody("");
+    // The textarea remounts when the mode flips; focus it on the next frame.
+    window.setTimeout(() => composerRef.current?.focus(), 0);
+  };
+
   const sendReply = () => {
     const body = replyBody.trim();
     if (!body) return;
@@ -108,8 +120,7 @@ export function SquarePanel({
       : cached;
     if (parent) onReply(parent, body);
     else onPost(body);
-    setReplyBody("");
-    setReplyDraft(null);
+    cancelReply();
   };
 
   return (
@@ -195,7 +206,7 @@ export function SquarePanel({
             <button
               type="button"
               className="icon-button tiny"
-              onClick={() => { setReplyDraft(null); setReplyBody(""); }}
+              onClick={cancelReply}
               aria-label={t("messages.cancelReply")}
               title={t("messages.cancelReply")}
             >
@@ -203,65 +214,71 @@ export function SquarePanel({
             </button>
           </div>
         )}
+        {/*
+          One composer, two modes. Replying used to render a *second* field below
+          the post field, so choosing "reply" (especially on your own post) left
+          two stacked input boxes. Now the same field switches over: the banner
+          above names the quoted author, the send button posts the reply, and
+          Escape returns to writing a new post.
+        */}
         <div className="composer">
           <div className="composer-field">
-            <textarea
-              ref={composerRef}
-              rows={1}
-              value={draft}
-              maxLength={SQUARE_POST_MAX}
-              placeholder={t("square.placeholder", { name: handle })}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  sendPost();
-                }
-              }}
-            />
-            <span className={draft.length >= SQUARE_POST_MAX ? "at-limit" : ""}>
-              {draft.length}/{SQUARE_POST_MAX}
-            </span>
-          </div>
-          <button
-            className="send-button"
-            disabled={!draft.trim()}
-            onClick={sendPost}
-            aria-label={t("square.post")}
-          >
-            <Send size={18} />
-          </button>
-        </div>
-        {replyDraft && (
-          <div className="composer square-reply-composer">
-            <div className="composer-field">
+            {replyDraft ? (
               <input
+                ref={composerRef as RefObject<HTMLInputElement>}
                 value={replyBody}
                 maxLength={SQUARE_REPLY_LIMIT}
                 placeholder={t("square.replyPlaceholder", { name: handle })}
+                aria-label={t("square.replyPlaceholder", { name: handle })}
                 onChange={(event) => setReplyBody(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") {
                     event.preventDefault();
                     sendReply();
                   }
-                  if (event.key === "Escape") {
-                    setReplyDraft(null);
-                    setReplyBody("");
+                  if (event.key === "Escape") cancelReply();
+                }}
+              />
+            ) : (
+              <textarea
+                ref={composerRef as RefObject<HTMLTextAreaElement>}
+                rows={1}
+                value={draft}
+                maxLength={SQUARE_POST_MAX}
+                placeholder={t("square.placeholder", { name: handle })}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    sendPost();
                   }
                 }}
               />
-              <span className={replyBody.length >= SQUARE_REPLY_LIMIT ? "at-limit" : ""}>
-                {replyBody.length}/{SQUARE_REPLY_LIMIT}
-              </span>
-            </div>
-            <button className="send-button" disabled={!replyBody.trim()} onClick={sendReply} aria-label={t("square.reply")}>
-              <Send size={18} />
-            </button>
+            )}
+            <span
+              className={
+                (replyDraft ? replyBody.length >= SQUARE_REPLY_LIMIT : draft.length >= SQUARE_POST_MAX)
+                  ? "at-limit"
+                  : ""
+              }
+            >
+              {replyDraft
+                ? `${replyBody.length}/${SQUARE_REPLY_LIMIT}`
+                : `${draft.length}/${SQUARE_POST_MAX}`}
+            </span>
           </div>
-        )}
+          <button
+            className="send-button"
+            disabled={replyDraft ? !replyBody.trim() : !draft.trim()}
+            onClick={replyDraft ? sendReply : sendPost}
+            aria-label={replyDraft ? t("square.reply") : t("square.post")}
+            title={replyDraft ? t("square.reply") : t("square.post")}
+          >
+            <Send size={18} />
+          </button>
+        </div>
         <p className="square-footnote">
-          {t("square.relayFootnote", { max: SQUARE_MESSAGE_LIMIT, hops: SQUARE_MAX_HOPS })}
+          {t("square.relayFootnote", { hops: SQUARE_MAX_HOPS })}
         </p>
       </div>
     </div>
