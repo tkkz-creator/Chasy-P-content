@@ -197,7 +197,7 @@ const toggle = async (input: HTMLInputElement | null) => {
 };
 
 const roomCodeFrom = (): string => {
-  const match = (document.body.textContent ?? "").match(/code ([A-Z0-9]{6})/);
+  const match = (document.body.textContent ?? "").match(/code ([A-Z0-9]{7})/);
   return match ? match[1] : "";
 };
 
@@ -271,7 +271,7 @@ beforeEach(() => {
 describe("Open Chat — member side", () => {
   it("joins with a code, receives a seat and shows itself as user2#NNNN", async () => {
     await onboard("guest", true);
-    const code = "ABC123";
+    const code = "ABC1234";
     fakeHostFor(code);
 
     await click(find("Create or join a room"));
@@ -292,7 +292,7 @@ describe("Open Chat — member side", () => {
 
   it("masks a banned word in a message pushed by the host", async () => {
     await onboard("guest", true);
-    const code = "MASK01";
+    const code = "MASK012";
     const { host } = fakeHostFor(code);
 
     await click(find("Create or join a room"));
@@ -329,7 +329,7 @@ describe("Open Chat — member side", () => {
 
   it("routes its own message through the host, addressed to the recipient", async () => {
     await onboard("guest", true);
-    const code = "RELAY1";
+    const code = "RELAY12";
     const { received } = fakeHostFor(code);
 
     await click(find("Create or join a room"));
@@ -353,7 +353,7 @@ describe("Open Chat — member side", () => {
 
   it("ignores a message attributed to a seat that does not exist", async () => {
     await onboard("guest", true);
-    const code = "GHOST1";
+    const code = "GHOST12";
     const { host } = fakeHostFor(code);
 
     await click(find("Create or join a room"));
@@ -397,7 +397,7 @@ describe("Open Chat — host side", () => {
     await settle();
 
     const code = roomCodeFrom();
-    expect(code).toHaveLength(6);
+    expect(code).toHaveLength(7);
 
     // A stranger connects to the room's rendezvous id and asks to join.
     const guest = new FakePeer();
@@ -636,7 +636,7 @@ describe("Public Square relay — pause and resume", () => {
 describe("Open Chat — spoofing", () => {
   it("ignores a message that claims another member's seat", async () => {
     await onboard("victim", true);
-    const code = "SPF001";
+    const code = "SPF0012";
     const host = fakeHostFor(code);
     await click(find("Create or join a room"));
     await click(find("Join with a code"));
@@ -681,7 +681,7 @@ describe("Open Chat — join handshake", () => {
     await click(find("Create room as Owner"));
     await settle();
     const code = roomCodeFrom();
-    expect(code).toHaveLength(6);
+    expect(code).toHaveLength(7);
 
     const guest = new FakePeer();
     const conn = guest.connect(`chsyp-oc-${code.toLowerCase()}`);
@@ -713,4 +713,111 @@ describe("Open Chat — join handshake", () => {
     // The welcome carries the new roster, so the guest can seat itself.
     expect(welcome.packet.seatId).toBeTruthy();
   }, 30000);
+});
+
+/**
+ * Mounts an independent app instance in its own container, so two "devices" can
+ * talk to each other through the shared FakePeer registry.
+ */
+async function mountApp() {
+  const node = document.createElement("div");
+  document.body.appendChild(node);
+  const root = createRoot(node);
+  // Every app instance is a separate "device": its own device store, but the
+  // shared FakePeer network, which is how two real phones would talk. Render
+  // under a localStorage shim so the two identities do not overwrite each other.
+  const shim = new Map<string, string>();
+  const realStorage = window.localStorage;
+  const ui = {
+    root,
+    node,
+    button: (label: string) =>
+      Array.from(node.querySelectorAll("button")).find((b) => (b.textContent ?? "").replace(/\s+/g, " ").includes(label)) ?? null,
+    activate: async (label: string) => {
+      const target = ui.button(label);
+      expect(target, `button ${label}`).toBeTruthy();
+      await act(async () => { target!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+      await settle(2);
+    },
+    fill: async (selector: string, value: string) => {
+      const field = node.querySelector(selector) as HTMLInputElement | null;
+      expect(field, selector).toBeTruthy();
+      await act(async () => {
+        setNative(field!, value);
+        field!.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await settle(2);
+    },
+    click: async (element: Element | null) => {
+      expect(element).toBeTruthy();
+      await act(async () => { element!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+      await settle(2);
+    },
+    text: () => node.textContent ?? "",
+  };
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => shim.get(key) ?? null,
+      setItem: (key: string, value: string) => { shim.set(key, String(value)); },
+      removeItem: (key: string) => { shim.delete(key); },
+      clear: () => shim.clear(),
+      key: (index: number) => Array.from(shim.keys())[index] ?? null,
+      get length() { return shim.size; },
+    },
+  });
+  await act(async () => { root.render(<App />); });
+  await settle();
+  Object.defineProperty(window, "localStorage", { configurable: true, value: realStorage });
+  return ui;
+}
+
+describe("Open Chat — three-way conversation", () => {
+  it("renders guest A's message in guest B's room", async () => {
+    const host = await mountApp();
+    await host.activate("Set up Chasy P");
+    await host.fill("#nickname", "hostperson");
+    await host.activate("Continue");
+    for (const box of Array.from(host.node.querySelectorAll<HTMLInputElement>(".consent-row input"))) {
+      await act(async () => { box.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+      await settle(1);
+    }
+    await host.activate("Agree and enter");
+    await host.activate("Open");
+    await host.activate("Create or join a room");
+    await host.fill("#oc-name", "Three Way");
+    await host.activate("Create room as Owner");
+    await settle(6);
+    const code = host.text().match(/code ([A-Z0-9]{7})/)?.[1] ?? "";
+    expect(code, "the host should publish a 7-digit code").toHaveLength(7);
+
+    const guestA = await mountApp();
+    const guestB = await mountApp();
+    expect(guestA.node).toBeTruthy();
+
+
+    for (const [guest, label] of [[guestA, "a"], [guestB, "b"]] as const) {
+      await guest.activate("Set up Chasy P");
+      await guest.fill("#nickname", `guest${label}`);
+      await guest.activate("Continue");
+      for (const box of Array.from(guest.node.querySelectorAll<HTMLInputElement>(".consent-row input"))) {
+        await act(async () => { box.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+        await settle(1);
+      }
+      await guest.activate("Agree and enter");
+      await guest.activate("Open");
+      await guest.activate("Create or join a room");
+      await guest.activate("Join with a code");
+      await guest.fill("#oc-code", code);
+      await guest.activate("Join room");
+      await settle(14);
+    }
+
+    await guestA.fill(".chat-pane .composer textarea, .chat-pane .composer-field textarea, .chat-pane .composer-field input", "hello from a");
+    await guestA.click(guestA.node.querySelector(".send-button"));
+    await settle(14);
+
+    expect(guestB.text(), "guest B should see guest A's message").toContain("hello from a");
+    await act(async () => { host.root.unmount(); guestA.root.unmount(); guestB.root.unmount(); });
+  }, 90000);
 });

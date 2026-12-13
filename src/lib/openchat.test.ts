@@ -139,12 +139,12 @@ describe("removeMember / transferOwnership", () => {
 
 describe("room code and name normalisation", () => {
   it("uppercases and strips invalid code characters", () => {
-    expect(normalizeRoomCode("ab-12 3cd")).toBe("AB123C");
+    expect(normalizeRoomCode("ab-12 3cde")).toBe("AB123CD");
   });
 
-  it("validates a 6-character code", () => {
-    expect(isValidRoomCode("abc123")).toBe(true);
-    expect(isValidRoomCode("abc12")).toBe(false);
+  it("validates a 7-character code", () => {
+    expect(isValidRoomCode("abc1234")).toBe(true);
+    expect(isValidRoomCode("abc123")).toBe(false);
   });
 
   it("collapses whitespace in room names", () => {

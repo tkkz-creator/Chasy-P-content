@@ -9,10 +9,10 @@ Live Demo: https://chasyp.pages.dev
 * **P2P Architecture:** Uses WebRTC for direct browser-to-browser communication.
 * **Privacy First:** Messages are exchanged directly between peers, ensuring high security and privacy.
 * **Real-time Chat:** Instant and seamless message delivery.
-* **Open Chat:** Anonymous public rooms — anyone with a 6-character code can join, and everyone appears under a self-chosen handle such as `user1#4821`.
+* **Open Chat:** Anonymous public rooms — anyone with a 7-character code can join, and everyone appears under a self-chosen handle such as `user1#4821`.
 * **Public Square:** One shared room, relayed browser to browser and held in memory only. No account, no server, no storage.
 * **12 languages:** English, Simplified and Traditional Chinese, Japanese, Korean, Arabic (RTL), Spanish, French, German, Portuguese, Italian and Russian.
-* **Terms of Service:** Every identity must accept the Terms before it can send anything.
+* **Terms of Service:** Every identity must accept the Terms before it can send anything. The full text is readable from the consent step during first-run setup, and re-readable from Settings at any time.
 
 ## 🏛 Public Square
 
@@ -81,12 +81,29 @@ Rooms live only while participants have Chasy P open — there is no server-side
 
 Chasy P requires acceptance of its Terms before use:
 
-* **First run:** the safety step includes a Terms checkbox that must be ticked to enter.
+* **First run:** the safety step includes a Terms checkbox that must be ticked to enter, and
+  a "Read the full Terms of Service" link sits directly under it, translating with the rest of
+  the app. The full text opens in a dialog without leaving setup.
 * **Each identity:** acceptance is recorded per identity (`chsyp-terms-v1` in local storage).
 * **Restored backups:** an identity that has no record for the current Terms version opens
   read-only behind a banner until it accepts.
 * **Re-acceptance:** bumping `TERMS_VERSION` in `src/lib/terms.ts` prompts everyone again.
 * **Review:** Settings → Legal → Terms of Service re-opens the current text.
+
+### Hand-out codes
+
+Every hand-out code is random `[A-Z0-9]`, is not case sensitive, and is longer
+the more sensitive the payload is:
+
+| Purpose | Length | Source |
+| --- | --- | --- |
+| Add a friend | 6 | `makeCode("friend")` |
+| Join an Open Chat room | 7 | `makeCode("openchat")` |
+| Send your data to another device | 8 | `makeCode("transfer")` |
+
+The lengths live in one place, `src/lib/codes.ts`; `normalizeCode`,
+`isValidCode` and `coerceAnyCode` enforce them for input, deep links and
+imported backups, so a pasted code is checked against the right kind.
 
 ## 🛠️ Development
 

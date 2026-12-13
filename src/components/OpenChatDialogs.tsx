@@ -23,6 +23,7 @@ import {
   normalizeBannedWords,
 } from "../lib/moderation";
 import {
+  OPEN_CHAT_CODE_LENGTH,
   OPEN_CHAT_MAX_ADMINS,
   OPEN_CHAT_MAX_MEMBERS,
   OPEN_CHAT_NAME_MAX,
@@ -173,7 +174,7 @@ export function OpenChatLobby({
             className="code-input"
             value={code}
             onChange={(event) => setCode(normalizeRoomCode(event.target.value))}
-            placeholder="A7K2Q9"
+            placeholder={"A7K2Q9X".slice(0, OPEN_CHAT_CODE_LENGTH)}
             autoComplete="off"
             autoFocus
           />

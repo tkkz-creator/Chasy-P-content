@@ -6,6 +6,7 @@
  * anonymous naming, ownership transfer) can be unit-tested without a browser.
  */
 
+import { OPEN_CHAT_CODE_LENGTH as OPEN_CHAT_ROOM_CODE_LENGTH } from "./codes";
 import { openChatLabel } from "./nickname";
 
 export const OPEN_CHAT_MAX_MEMBERS = 500;
@@ -14,7 +15,8 @@ export const OPEN_CHAT_MAX_ROOMS_PER_USER = 5;
 export const OPEN_CHAT_NAME_MAX = 30;
 export const OPEN_CHAT_RULES_MAX = 500;
 export const OPEN_CHAT_TOPIC_MAX = 80;
-export const OPEN_CHAT_CODE_LENGTH = 6;
+/** Re-exported so room codes stay in one place with the other code kinds. */
+export const OPEN_CHAT_CODE_LENGTH = OPEN_CHAT_ROOM_CODE_LENGTH;
 export const OPEN_CHAT_OWNER_NAME = "Owner";
 
 /** Slow mode: minimum gap between messages from one anonymous seat. */
