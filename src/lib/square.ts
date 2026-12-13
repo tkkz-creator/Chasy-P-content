@@ -70,6 +70,37 @@ export type SquareHandle = { nickname: string; tag: string };
 
 export const emptySquareRelay = (): SquareRelay => ({ inbox: [], seen: [], relayCopies: {} });
 
+/**
+ * Everything the square needs at runtime for one account.
+ *
+ * Deliberately *not* part of the persisted app data: the square exists only in
+ * the memory of the instance that has it open. When the last tab closes the
+ * heap goes with it, so the conversation is gone for everyone.
+ */
+export type SquareMemory = { posts: SquarePost[]; relay: SquareRelay };
+
+const memory = new Map<string, SquareMemory>();
+
+/** The live state for an account, created on first use. */
+export function squareMemoryFor(ownerId: string): SquareMemory {
+  const existing = memory.get(ownerId);
+  if (existing) return existing;
+  const fresh: SquareMemory = { posts: [], relay: emptySquareRelay() };
+  memory.set(ownerId, fresh);
+  return fresh;
+}
+
+/**
+ * Forgets the square for one account, or for everybody when called with no id.
+ *
+ * Used when the user erases the device and by the tests, which have to simulate
+ * a fresh page load directly (unmounting React does not clear a module).
+ */
+export function clearSquareMemory(ownerId?: string): void {
+  if (ownerId === undefined) memory.clear();
+  else memory.delete(ownerId);
+}
+
 /** `user1#4821` */
 export function squareHandle(handle: SquareHandle | null | undefined): string {
   if (!handle) return "";
@@ -255,7 +286,13 @@ export function drainInbox(relay: SquareRelay): { relay: SquareRelay; posts: Squ
   };
 }
 
-/** Threads posts by their parent; orphans stay visible as top-level posts. */
+/**
+ * Threads posts by their parent; orphans stay visible as top-level posts.
+ *
+ * Roots are ordered newest-last, exactly like the stored feed: a new post is
+ * appended to the bottom of the conversation instead of being pushed to the top,
+ * which matches every other chat in the app.
+ */
 export function threadsFrom(posts: SquarePost[]): {
   roots: SquarePost[];
   replies: Record<string, SquarePost[]>;
@@ -270,7 +307,7 @@ export function threadsFrom(posts: SquarePost[]): {
     }
     (replies[post.replyTo] ??= []).push(post);
   }
-  roots.sort((a, b) => b.sentAt - a.sentAt);
+  roots.sort((a, b) => a.sentAt - b.sentAt);
   for (const key of Object.keys(replies)) replies[key].sort((a, b) => a.sentAt - b.sentAt);
   return { roots, replies };
 }

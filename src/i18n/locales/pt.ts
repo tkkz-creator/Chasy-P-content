@@ -420,7 +420,7 @@ export const pt: Catalogue = {
   "square.relayOn": "A retransmitir · a publicar como {name}",
   "square.relayPaused": "Retransmissão em pausa · a publicar como {name}",
   "square.hops": "retransmitido ×{count}",
-  "square.relayFootnote": "Sem servidor: a praça guarda as {max} entradas mais recentes e as antigas desaparecem. As publicações chegam a amigos de amigos (até {hops} saltos) só com a praça aberta.",
+  "square.relayFootnote": "Nada é guardado: a praça só existe na memória de quem a tem aberta e desaparece ao fechar o último separador. As publicações novas aparecem em baixo e chegam a amigos de amigos (até {hops} saltos) só com a praça aberta.",
   "square.replyAction": "Responder",
 
   "messages.choose": "Escolha uma conversa.",

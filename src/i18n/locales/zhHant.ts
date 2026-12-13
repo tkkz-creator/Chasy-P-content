@@ -420,7 +420,7 @@ export const zhHant: Catalogue = {
   "square.relayOn": "正在接力 · 以 {name} 發佈",
   "square.relayPaused": "接力已暫停 · 以 {name} 發佈",
   "square.hops": "已接力 {count} 次",
-  "square.relayFootnote": "沒有伺服器：廣場只保留最新 {max} 則，更早的會被丟棄。只有在廣場開啟時，發佈內容才會傳到好友的好友（最多 {hops} 跳）。",
+  "square.relayFootnote": "不儲存任何內容：廣場只存在於開著它的人的記憶體中，最後一個分頁關閉後就會清空。新發佈顯示在底部，並且只在廣場開啟時才會傳到好友的好友（最多 {hops} 跳）。",
   "square.replyAction": "回覆",
 
   "messages.choose": "選擇一個對話。",

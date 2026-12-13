@@ -420,7 +420,7 @@ export const ko: Catalogue = {
   "square.relayOn": "릴레이 중 · {name}(으)로 게시",
   "square.relayPaused": "릴레이 일시정지 · {name}(으)로 게시",
   "square.hops": "릴레이 {count}회",
-  "square.relayFootnote": "서버가 없습니다. 광장은 최신 {max}개만 보관하며 오래된 것부터 사라집니다. 게시물은 광장이 열려 있는 동안에만 친구의 친구까지(최대 {hops}홉) 전달됩니다.",
+  "square.relayFootnote": "아무것도 저장하지 않습니다. 광장은 열어 둔 사람의 메모리에만 존재하며 마지막 탭을 닫으면 사라집니다. 새 게시물은 아래에 추가되고, 광장이 열려 있는 동안에만 친구의 친구까지(최대 {hops}홉) 전달됩니다.",
   "square.replyAction": "답장",
 
   "messages.choose": "대화를 선택하세요.",

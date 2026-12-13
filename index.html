@@ -23,6 +23,19 @@
       allow="clipboard-write; clipboard-read"
       hidden
     ></iframe>
+    <script>
+      /*
+        The chat runs inside #chsyp-frame. Inside a real host page
+        (chasyp.pages.dev) the messages are posted further up; here they only
+        keep this document's own title accurate, which is also what happens when
+        the app is opened directly rather than embedded.
+      */
+      window.addEventListener("message", function (event) {
+        var data = event && event.data;
+        if (!data || data.type !== "chasyp:title") return;
+        if (typeof data.title === "string" && data.title) document.title = data.title;
+      });
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

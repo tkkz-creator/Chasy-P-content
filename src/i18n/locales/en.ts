@@ -422,7 +422,7 @@ export const en: Catalogue = {
   "square.relayOn": "Relaying · posting as {name}",
   "square.relayPaused": "Relay paused · posting as {name}",
   "square.hops": "relayed ×{count}",
-  "square.relayFootnote": "No server: the square keeps the newest {max} entries and older ones drop off. Posts reach friends of friends (up to {hops} hops) only while the square is open.",
+  "square.relayFootnote": "Nothing is stored: the square lives only in the memory of whoever has it open, and closes with the last tab. New posts appear at the bottom, and reach friends of friends (up to {hops} hops) only while the square is open.",
   "square.replyAction": "Reply",
 
   /* -------------------------------- messages ------------------------------ */

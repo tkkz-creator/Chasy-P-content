@@ -420,7 +420,7 @@ export const ja: Catalogue = {
   "square.relayOn": "リレー中 · {name} として投稿",
   "square.relayPaused": "リレー停止中 · {name} として投稿",
   "square.hops": "リレー {count} 回",
-  "square.relayFootnote": "サーバーなし。広場は最新 {max} 件のみ保持し、古いものから消えます。投稿は広場を開いている間だけ、友だちの友だちまで（最大 {hops} ホップ）届きます。",
+  "square.relayFootnote": "保存は一切しません。広場は開いている人のメモリの中だけに存在し、最後のタブを閉じると消えます。新しい投稿は下に追加され、広場を開いている間だけ友だちの友だちまで（最大 {hops} ホップ）届きます。",
   "square.replyAction": "返信",
 
   "messages.choose": "会話を選んでください。",

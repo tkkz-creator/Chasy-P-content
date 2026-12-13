@@ -172,14 +172,15 @@ describe("bucket relay", () => {
 });
 
 describe("threading", () => {
-  it("groups replies under their parent and keeps roots newest first", () => {
+  it("groups replies under their parent and appends roots newest-last", () => {
     const { roots, replies } = threadsFrom([
       post({ id: "a", sentAt: 1 }),
       post({ id: "b", sentAt: 2 }),
       post({ id: "r1", kind: "reply", replyTo: "a", sentAt: 3 }),
       post({ id: "r2", kind: "reply", replyTo: "a", sentAt: 4 }),
     ]);
-    expect(roots.map((item) => item.id)).toEqual(["b", "a"]);
+    // Newest last: the feed appends, it does not push to the top.
+    expect(roots.map((item) => item.id)).toEqual(["a", "b"]);
     expect(replies.a.map((item) => item.id)).toEqual(["r1", "r2"]);
   });
 

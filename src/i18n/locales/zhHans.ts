@@ -420,7 +420,7 @@ export const zhHans: Catalogue = {
   "square.relayOn": "正在接力 · 以 {name} 发布",
   "square.relayPaused": "接力已暂停 · 以 {name} 发布",
   "square.hops": "已接力 {count} 次",
-  "square.relayFootnote": "没有服务器：广场只保留最新 {max} 条，更早的会被丢弃。只有在广场打开时，发布内容才会传到好友的好友（最多 {hops} 跳）。",
+  "square.relayFootnote": "不保存任何内容：广场只存在于开着它的人的内存中，最后一个标签页关闭后就会清空。新发布显示在底部，并且只在广场打开时才会传到好友的好友（最多 {hops} 跳）。",
   "square.replyAction": "回复",
 
   "messages.choose": "选择一个对话。",

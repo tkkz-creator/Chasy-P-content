@@ -420,7 +420,7 @@ export const it: Catalogue = {
   "square.relayOn": "Rilancio attivo · pubblichi come {name}",
   "square.relayPaused": "Rilancio in pausa · pubblichi come {name}",
   "square.hops": "rilanciato ×{count}",
-  "square.relayFootnote": "Nessun server: la piazza tiene le {max} voci più recenti e le più vecchie spariscono. I post raggiungono gli amici degli amici (fino a {hops} salti) solo con la piazza aperta.",
+  "square.relayFootnote": "Niente viene salvato: la piazza esiste solo nella memoria di chi la tiene aperta e sparisce chiudendo l’ultima scheda. I nuovi post compaiono in basso e raggiungono gli amici degli amici (fino a {hops} salti) solo con la piazza aperta.",
   "square.replyAction": "Rispondi",
 
   "messages.choose": "Scegli una conversazione.",

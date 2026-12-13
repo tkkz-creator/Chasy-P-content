@@ -147,6 +147,7 @@ vi.mock("framer-motion", async () => {
 });
 
 const { default: App } = await import("./App");
+const { clearSquareMemory, squareMemoryFor } = await import("./lib/square");
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -258,6 +259,7 @@ function fakeHostFor(code: string) {
 
 beforeEach(() => {
   FakePeer.registry.clear();
+  clearSquareMemory();
   localStorage.clear();
   sessionStorage.clear();
   document.body.innerHTML = "";
@@ -602,17 +604,22 @@ describe("Public Square relay — pause and resume", () => {
     });
     await settle(4);
 
-    let stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
-    expect(stored.square[me.id].posts ?? []).toHaveLength(0);
-    expect(stored.square[me.id].relay.inbox).toHaveLength(1);
+    // Buffered in runtime memory only: nothing reaches storage and nothing is
+    // shown while another conversation is in front.
+    const stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
+    expect(stored.square?.[me.id]?.posts).toBeUndefined();
+    expect(stored.square?.[me.id]?.relay).toBeUndefined();
+    expect(squareMemoryFor(me.id).relay.inbox).toHaveLength(1);
+    expect(squareMemoryFor(me.id).posts).toHaveLength(0);
+    expect(document.body.textContent).not.toContain("relayed p1");
 
     // Reopening the square drains the inbox and shows the post.
     await click(find("Square"));
-    await settle(6);
+    // The single-instance election resolves on the next tick.
+    await settle(14);
     expect(document.body.textContent).toContain("relayed p1");
-    stored = JSON.parse(localStorage.getItem("chsyp-local-v1")!);
-    expect(stored.square[me.id].posts).toHaveLength(1);
-    expect(stored.square[me.id].relay.inbox).toHaveLength(0);
+    expect(squareMemoryFor(me.id).posts).toHaveLength(1);
+    expect(squareMemoryFor(me.id).relay.inbox).toHaveLength(0);
   }, 30000);
 
   it("shows exactly one create-room button in Open Chat", async () => {
@@ -663,5 +670,47 @@ describe("Open Chat — spoofing", () => {
     });
     await settle(4);
     expect(document.querySelector(".oc-feed")?.textContent ?? "").not.toContain("I am somebody else");
+  }, 30000);
+});
+
+describe("Open Chat — join handshake", () => {
+  it("answers a joiner on the inbound connection (the welcome reaches the guest)", async () => {
+    await onboard("hostperson", true);
+    await click(find("Create or join a room"));
+    await type(document.getElementById("oc-name") as HTMLInputElement, "Round Trip");
+    await click(find("Create room as Owner"));
+    await settle();
+    const code = roomCodeFrom();
+    expect(code).toHaveLength(6);
+
+    const guest = new FakePeer();
+    const conn = guest.connect(`chsyp-oc-${code.toLowerCase()}`);
+    await settle(6);
+    const received: any[] = [];
+    conn.on("data", (payload: any) => received.push(payload));
+
+    await act(async () => {
+      conn.send({
+        from: "guest",
+        packet: {
+          type: "oc-intro",
+          roomCode: code,
+          requestId: "r1",
+          memberId: "",
+          peerId: guest.id,
+          userNumber: 0,
+        },
+      });
+    });
+    await settle(10);
+
+    // The host must be able to *send* back on the connection the guest dialled.
+    // Before the fix the inbound connection was only reachable under the host
+    // rendezvous id, so ocRoute found nothing and the guest waited forever.
+    const welcome = received.find((item) => item?.packet?.type === "oc-welcome");
+    expect(welcome, "the host should answer with a welcome").toBeTruthy();
+    expect(welcome.packet.members).toHaveLength(2);
+    // The welcome carries the new roster, so the guest can seat itself.
+    expect(welcome.packet.seatId).toBeTruthy();
   }, 30000);
 });
